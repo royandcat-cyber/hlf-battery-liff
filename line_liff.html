@@ -1,0 +1,1265 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>合力發電池 - LINE LIFF 進銷存系統</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Google Fonts: Noto Sans TC & Inter -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <!-- Lucide Icons CDN -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Inter', 'Noto Sans TC', 'sans-serif'],
+                    },
+                    colors: {
+                        line: '#06C755',
+                        lineDark: '#05a647',
+                        slateDark: '#1E293B',
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        /* 隱藏捲軸但保留滾動功能 */
+        .no-scrollbar::-webkit-scrollbar {
+            display: none;
+        }
+        .no-scrollbar {
+            -ms-overflow-style: none;
+            scrollbar-width: none;
+        }
+
+        /* 條碼掃描雷射動畫 */
+        @keyframes scanLine {
+            0% { top: 10%; opacity: 0.2; }
+            50% { top: 85%; opacity: 1; }
+            100% { top: 10%; opacity: 0.2; }
+        }
+        .animate-scan {
+            animation: scanLine 1.5s ease-in-out infinite;
+        }
+
+        /* 底部抽屜與彈窗進場動畫 */
+        @keyframes slideUp {
+            from { transform: translateY(100%); }
+            to { transform: translateY(0); }
+        }
+        .animate-slide-up {
+            animation: slideUp 0.28s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+        }
+
+        @keyframes fadeIn {
+            from { opacity: 0; transform: scale(0.96); }
+            to { opacity: 1; transform: scale(1); }
+        }
+        .animate-fade-in {
+            animation: fadeIn 0.2s ease-out forwards;
+        }
+    </style>
+</head>
+<body class="bg-slate-900 text-slate-800 antialiased min-h-[100dvh] flex items-center justify-center md:p-6">
+
+    <!-- 手機外框容器 (桌面版置中 430px 模擬 LINE LIFF，手機版全螢幕) -->
+    <div id="app-shell" class="w-full max-w-[430px] h-[100dvh] md:h-[850px] md:max-h-[92vh] bg-slate-50 md:rounded-[2.25rem] md:border-[8px] md:border-slate-800 shadow-2xl flex flex-col overflow-hidden relative">
+
+        <!-- LINE LIFF 模擬頂部狀態列 -->
+        <header class="bg-slateDark text-white px-4 py-3 flex items-center justify-between shrink-0 z-20 shadow-sm">
+            <div class="flex items-center gap-2.5">
+                <div class="w-8 h-8 rounded-lg bg-line flex items-center justify-center shadow-inner shrink-0">
+                    <i data-lucide="battery-charging" class="w-5 h-5 text-white"></i>
+                </div>
+                <div>
+                    <h1 class="text-sm font-bold tracking-wide leading-tight flex items-center gap-1.5">
+                        合力發電池 進銷存
+                        <span class="text-[10px] font-medium bg-line/20 text-line px-1.5 py-0.5 rounded">LIFF</span>
+                    </h1>
+                    <p class="text-[11px] text-slate-300 flex items-center gap-1 mt-0.5">
+                        <span class="w-1.5 h-1.5 rounded-full bg-line inline-block"></span>
+                        王技師 · 門市倉管
+                    </p>
+                </div>
+            </div>
+            <button onclick="showToast('已模擬最小化 LINE LIFF 視窗', 'info')" class="p-2 rounded-full hover:bg-slate-700/80 active:scale-95 transition text-slate-300 hover:text-white" aria-label="關閉">
+                <i data-lucide="x" class="w-5 h-5"></i>
+            </button>
+        </header>
+
+        <!-- Toast 提示訊息容器 -->
+        <div id="toast-container" class="absolute top-16 left-4 right-4 z-50 pointer-events-none flex flex-col gap-2"></div>
+
+        <!-- 主內容滾動區 -->
+        <main id="main-content" class="flex-1 overflow-y-auto no-scrollbar pb-24 px-4 pt-4">
+            <!-- 內容由 JavaScript 動態渲染 -->
+        </main>
+
+        <!-- 底部導覽列 (5個分頁) -->
+        <nav class="bg-white border-t border-slate-200 px-2 py-1.5 flex items-center justify-around shrink-0 z-20 shadow-[0_-4px_12px_rgba(0,0,0,0.03)]">
+            <button onclick="switchTab('dashboard')" id="nav-dashboard" class="nav-btn flex flex-col items-center justify-center w-16 py-1.5 rounded-xl transition">
+                <i data-lucide="layout-dashboard" class="w-5 h-5 mb-0.5"></i>
+                <span class="text-[11px] font-medium">總覽</span>
+            </button>
+            <button onclick="switchTab('inventory')" id="nav-inventory" class="nav-btn flex flex-col items-center justify-center w-16 py-1.5 rounded-xl transition">
+                <i data-lucide="boxes" class="w-5 h-5 mb-0.5"></i>
+                <span class="text-[11px] font-medium">庫存</span>
+            </button>
+            <button onclick="switchTab('sales')" id="nav-sales" class="nav-btn flex flex-col items-center justify-center w-16 py-1.5 rounded-xl transition relative">
+                <div class="w-11 h-11 -mt-6 rounded-full bg-line text-white flex items-center justify-center shadow-lg shadow-line/30 border-4 border-white mb-0.5">
+                    <i data-lucide="scan-line" class="w-5 h-5"></i>
+                </div>
+                <span class="text-[11px] font-bold">銷貨</span>
+            </button>
+            <button onclick="switchTab('purchase')" id="nav-purchase" class="nav-btn flex flex-col items-center justify-center w-16 py-1.5 rounded-xl transition">
+                <i data-lucide="package-plus" class="w-5 h-5 mb-0.5"></i>
+                <span class="text-[11px] font-medium">進貨</span>
+            </button>
+            <button onclick="switchTab('logs')" id="nav-logs" class="nav-btn flex flex-col items-center justify-center w-16 py-1.5 rounded-xl transition">
+                <i data-lucide="history" class="w-5 h-5 mb-0.5"></i>
+                <span class="text-[11px] font-medium">紀錄</span>
+            </button>
+        </nav>
+
+        <!-- ==================== 互動彈窗與抽屜 ==================== -->
+
+        <!-- 1. 庫存詳情與快速盤點底部抽屜 (Bottom Sheet) -->
+        <div id="stocktake-sheet" class="hidden absolute inset-0 z-40 bg-slate-900/60 backdrop-blur-[2px] flex items-end">
+            <div class="bg-white w-full rounded-t-3xl p-5 animate-slide-up shadow-2xl max-h-[85%] overflow-y-auto no-scrollbar">
+                <div class="w-12 h-1.5 bg-slate-200 rounded-full mx-auto mb-4"></div>
+                <div id="stocktake-content"></div>
+            </div>
+        </div>
+
+        <!-- 2. 模擬條碼掃描遮罩 -->
+        <div id="scanner-overlay" class="hidden absolute inset-0 z-50 bg-slate-950/90 flex flex-col items-center justify-center p-6 text-white">
+            <div class="text-center mb-6">
+                <span class="inline-flex items-center gap-1.5 bg-line/20 text-line text-xs font-semibold px-3 py-1 rounded-full mb-2">
+                    <i data-lucide="camera" class="w-3.5 h-3.5"></i> LINE LIFF 相機掃描中
+                </span>
+                <p class="text-sm text-slate-300">請將電池外箱或保固條碼對準框內</p>
+            </div>
+            <!-- 掃描框 -->
+            <div class="w-64 h-44 border-2 border-line/70 rounded-2xl relative overflow-hidden bg-slate-900/50 shadow-[0_0_30px_rgba(6,199,85,0.2)]">
+                <!-- 四角裝飾 -->
+                <div class="absolute top-0 left-0 w-6 h-6 border-t-4 border-l-4 border-line rounded-tl-lg"></div>
+                <div class="absolute top-0 right-0 w-6 h-6 border-t-4 border-r-4 border-line rounded-tr-lg"></div>
+                <div class="absolute bottom-0 left-0 w-6 h-6 border-b-4 border-l-4 border-line rounded-bl-lg"></div>
+                <div class="absolute bottom-0 right-0 w-6 h-6 border-b-4 border-r-4 border-line rounded-br-lg"></div>
+                <!-- 掃描線 -->
+                <div class="absolute left-2 right-2 h-0.5 bg-line shadow-[0_0_12px_#06C755] animate-scan"></div>
+                <!-- 模擬條碼圖示 -->
+                <div class="h-full flex items-center justify-center opacity-30">
+                    <i data-lucide="barcode" class="w-32 h-20"></i>
+                </div>
+            </div>
+            <p class="mt-6 text-xs text-slate-400 animate-pulse">正在辨識型號與製造批號...</p>
+        </div>
+
+        <!-- 3. 模擬 LINE 電子保固卡 (Flex Message 樣式) -->
+        <div id="warranty-modal" class="hidden absolute inset-0 z-50 bg-slate-900/75 backdrop-blur-xs flex items-center justify-center p-5">
+            <div class="w-full max-w-[340px] animate-fade-in">
+                <div class="flex items-center justify-between text-white mb-2 px-1">
+                    <span class="text-xs font-medium flex items-center gap-1.5 text-line">
+                        <i data-lucide="message-circle" class="w-4 h-4"></i> 已推播至車主 LINE 聊天室
+                    </span>
+                    <button onclick="closeWarrantyModal()" class="text-slate-300 hover:text-white p-1">
+                        <i data-lucide="x" class="w-5 h-5"></i>
+                    </button>
+                </div>
+                <!-- LINE Flex Message 卡片本體 -->
+                <div id="warranty-card-body" class="bg-white rounded-2xl overflow-hidden shadow-2xl border border-slate-200">
+                    <!-- 動態填入 -->
+                </div>
+                <button onclick="closeWarrantyModal()" class="mt-4 w-full py-3 bg-line hover:bg-lineDark text-white font-bold rounded-xl shadow-lg active:scale-[0.98] transition text-sm">
+                    完成並返回
+                </button>
+            </div>
+        </div>
+
+    </div>
+
+    <!-- ==================== 應用程式邏輯 ==================== -->
+    <script>
+        // --- 1. 初始模擬資料庫 (台灣電池市場真實規格) ---
+        const state = {
+            currentTab: 'dashboard',
+            searchQuery: '',
+            categoryFilter: '全部',
+            logFilter: '全部',
+            todaySalesAmount: 11200,
+            recycledCount: 14,
+            // 銷售表單暫存狀態
+            salesForm: {
+                batteryId: 'BAT-01',
+                qty: 1,
+                customer: '',
+                warrantyMonths: 12,
+                hasRecycle: true,
+                recycleType: 'car_std' // car_std (-300), car_lg (-400), moto (-50)
+            },
+            // 進貨表單暫存狀態
+            purchaseForm: {
+                supplier: '台灣湯淺 YUASA',
+                batteryId: 'BAT-02',
+                qty: 10,
+                unitCost: 2350,
+                batch: '26W48'
+            },
+            // 8 筆真實台灣市場電池品項
+            batteries: [
+                {
+                    id: 'BAT-01',
+                    model: '55B24L',
+                    brand: 'YUASA 湯淺',
+                    category: '日規汽車',
+                    stock: 12,
+                    safetyStock: 6,
+                    ageDays: 24,
+                    price: 2600,
+                    cost: 1650,
+                    batch: '26W44',
+                    needsCharge: false
+                },
+                {
+                    id: 'BAT-02',
+                    model: '80D26L',
+                    brand: 'GS 統力',
+                    category: '日規汽車',
+                    stock: 3,
+                    safetyStock: 6,
+                    ageDays: 38,
+                    price: 3400,
+                    cost: 2350,
+                    batch: '26W42',
+                    needsCharge: false
+                },
+                {
+                    id: 'BAT-03',
+                    model: 'Q85 EFB',
+                    brand: 'AMARON 愛馬龍',
+                    category: '日規汽車',
+                    stock: 4,
+                    safetyStock: 5,
+                    ageDays: 96,
+                    price: 4600,
+                    cost: 3200,
+                    batch: '26W34',
+                    needsCharge: true
+                },
+                {
+                    id: 'BAT-04',
+                    model: 'DIN66 (56638)',
+                    brand: 'VARTA 華達',
+                    category: '歐規汽車',
+                    stock: 7,
+                    safetyStock: 4,
+                    ageDays: 108,
+                    price: 4800,
+                    cost: 3450,
+                    batch: '26W32',
+                    needsCharge: true
+                },
+                {
+                    id: 'BAT-05',
+                    model: 'LN3 AGM (70Ah)',
+                    brand: 'VARTA 華達',
+                    category: '歐規汽車',
+                    stock: 2,
+                    safetyStock: 4,
+                    ageDays: 45,
+                    price: 7800,
+                    cost: 5600,
+                    batch: '26W41',
+                    needsCharge: false
+                },
+                {
+                    id: 'BAT-06',
+                    model: 'YTX7A-BS (7號)',
+                    brand: 'YUASA 湯淺',
+                    category: '機車電池',
+                    stock: 18,
+                    safetyStock: 10,
+                    ageDays: 15,
+                    price: 850,
+                    cost: 520,
+                    batch: '26W46',
+                    needsCharge: false
+                },
+                {
+                    id: 'BAT-07',
+                    model: 'TTZ10S (10號)',
+                    brand: 'GS 統力',
+                    category: '機車電池',
+                    stock: 4,
+                    safetyStock: 8,
+                    ageDays: 112,
+                    price: 1250,
+                    cost: 780,
+                    batch: '26W31',
+                    needsCharge: true
+                },
+                {
+                    id: 'BAT-08',
+                    model: '46B24R',
+                    brand: 'AMARON 愛馬龍',
+                    category: '日規汽車',
+                    stock: 9,
+                    safetyStock: 5,
+                    ageDays: 30,
+                    price: 2750,
+                    cost: 1800,
+                    batch: '26W43',
+                    needsCharge: false
+                }
+            ],
+            // 初始異動紀錄
+            logs: [
+                {
+                    id: 'LOG-105',
+                    time: '今天 10:42',
+                    type: 'sales',
+                    model: 'Q85 EFB',
+                    qtyChange: -1,
+                    amount: 4300,
+                    note: '車號 BRC-8829 (含舊電池折抵 -$300)',
+                    operator: '王技師'
+                },
+                {
+                    id: 'LOG-104',
+                    time: '今天 10:42',
+                    type: 'recycle',
+                    model: '舊電池回收 (汽車標準)',
+                    qtyChange: +1,
+                    amount: -300,
+                    note: '配合車號 BRC-8829 銷貨回收',
+                    operator: '王技師'
+                },
+                {
+                    id: 'LOG-103',
+                    time: '今天 09:15',
+                    type: 'sales',
+                    model: 'LN3 AGM (70Ah)',
+                    qtyChange: -1,
+                    amount: 6900,
+                    note: '順達保修廠調貨 (批號 26W41)',
+                    operator: '王技師'
+                },
+                {
+                    id: 'LOG-102',
+                    time: '昨天 16:30',
+                    type: 'purchase',
+                    model: 'YTX7A-BS (7號)',
+                    qtyChange: +15,
+                    amount: 7800,
+                    note: '台灣湯淺 YUASA 進貨 · 批號 26W46',
+                    operator: '陳店長'
+                },
+                {
+                    id: 'LOG-101',
+                    time: '昨天 14:10',
+                    type: 'adjust',
+                    model: '55B24L',
+                    qtyChange: -1,
+                    amount: 0,
+                    note: '門市盤點調整：外觀碰撞退回原廠檢修',
+                    operator: '王技師'
+                }
+            ]
+        };
+
+        const recycleOptions = {
+            car_std: { label: '一般汽車舊電池', discount: 300 },
+            car_lg: { label: '歐規/啟停大型舊電池', discount: 400 },
+            moto: { label: '機車舊電池', discount: 50 }
+        };
+
+        // --- 2. 工具函式 ---
+        function formatCurrency(num) {
+            return '$' + Number(num).toLocaleString('zh-TW');
+        }
+
+        function getCurrentTimeStr() {
+            const now = new Date();
+            const hh = String(now.getHours()).padStart(2, '0');
+            const mm = String(now.getMinutes()).padStart(2, '0');
+            return `今天 ${hh}:${mm}`;
+        }
+
+        function showToast(message, type = 'success') {
+            const container = document.getElementById('toast-container');
+            const toast = document.createElement('div');
+            const styles = {
+                success: 'bg-slateDark text-white border-l-4 border-line',
+                warning: 'bg-slateDark text-white border-l-4 border-amber-500',
+                error: 'bg-red-600 text-white border-l-4 border-red-900',
+                info: 'bg-slate-700 text-white border-l-4 border-sky-400'
+            };
+            const icons = {
+                success: 'check-circle-2',
+                warning: 'alert-triangle',
+                error: 'x-circle',
+                info: 'info'
+            };
+            toast.className = `${styles[type]} px-3.5 py-2.5 rounded-xl shadow-xl flex items-center gap-2.5 text-xs font-medium animate-fade-in pointer-events-auto`;
+            toast.innerHTML = `<i data-lucide="${icons[type]}" class="w-4 h-4 shrink-0"></i><span>${message}</span>`;
+            container.appendChild(toast);
+            lucide.createIcons();
+
+            setTimeout(() => {
+                toast.style.opacity = '0';
+                toast.style.transition = 'opacity 0.3s ease';
+                setTimeout(() => toast.remove(), 300);
+            }, 2600);
+        }
+
+        // --- 3. 分頁切換與導覽列更新 ---
+        function switchTab(tabName) {
+            state.currentTab = tabName;
+            updateNavUI();
+            renderCurrentTab();
+            document.getElementById('main-content').scrollTop = 0;
+        }
+
+        function updateNavUI() {
+            const tabs = ['dashboard', 'inventory', 'sales', 'purchase', 'logs'];
+            tabs.forEach(t => {
+                const btn = document.getElementById(`nav-${t}`);
+                if (t === 'sales') {
+                    btn.className = `nav-btn flex flex-col items-center justify-center w-16 py-1.5 rounded-xl transition relative ${state.currentTab === 'sales' ? 'text-line' : 'text-slate-500'}`;
+                } else {
+                    btn.className = `nav-btn flex flex-col items-center justify-center w-16 py-1.5 rounded-xl transition ${state.currentTab === t ? 'text-line bg-line/10 font-bold' : 'text-slate-400 hover:text-slate-600'}`;
+                }
+            });
+        }
+
+        function renderCurrentTab() {
+            const main = document.getElementById('main-content');
+            switch (state.currentTab) {
+                case 'dashboard': main.innerHTML = renderDashboard(); break;
+                case 'inventory': main.innerHTML = renderInventory(); break;
+                case 'sales': main.innerHTML = renderSales(); break;
+                case 'purchase': main.innerHTML = renderPurchase(); break;
+                case 'logs': main.innerHTML = renderLogs(); break;
+            }
+            lucide.createIcons();
+        }
+
+        // --- 4. 頁面渲染：總覽 (Dashboard) ---
+        function renderDashboard() {
+            const lowStockItems = state.batteries.filter(b => b.stock <= b.safetyStock);
+            const ageAlertItems = state.batteries.filter(b => b.ageDays > 90 && b.needsCharge);
+
+            return `
+                <!-- KPI 戰情卡片 (2x2) -->
+                <div class="grid grid-cols-2 gap-3 mb-5">
+                    <div class="bg-white p-3.5 rounded-2xl border border-slate-200/80 shadow-sm">
+                        <div class="flex items-center justify-between mb-1.5">
+                            <span class="text-[11px] font-medium text-slate-500">今日銷貨金額</span>
+                            <div class="w-7 h-7 rounded-lg bg-line/10 text-line flex items-center justify-center">
+                                <i data-lucide="dollar-sign" class="w-4 h-4"></i>
+                            </div>
+                        </div>
+                        <div class="text-xl font-bold text-slateDark tracking-tight">${formatCurrency(state.todaySalesAmount)}</div>
+                        <div class="text-[10px] text-line font-medium mt-1 flex items-center gap-0.5">
+                            <i data-lucide="trending-up" class="w-3 h-3"></i> 即時連動門市收銀
+                        </div>
+                    </div>
+
+                    <div onclick="filterLowStockAndGo()" class="bg-white p-3.5 rounded-2xl border ${lowStockItems.length > 0 ? 'border-red-200 bg-red-50/30' : 'border-slate-200/80'} shadow-sm cursor-pointer active:scale-[0.98] transition">
+                        <div class="flex items-center justify-between mb-1.5">
+                            <span class="text-[11px] font-medium text-slate-500">低於安全水位</span>
+                            <div class="w-7 h-7 rounded-lg bg-red-100 text-red-600 flex items-center justify-center">
+                                <i data-lucide="alert-octagon" class="w-4 h-4"></i>
+                            </div>
+                        </div>
+                        <div class="text-xl font-bold ${lowStockItems.length > 0 ? 'text-red-600' : 'text-slateDark'}">${lowStockItems.length} <span class="text-xs font-normal text-slate-500">項</span></div>
+                        <div class="text-[10px] text-red-500 font-medium mt-1">點擊查看低庫存清單 →</div>
+                    </div>
+
+                    <div class="bg-white p-3.5 rounded-2xl border ${ageAlertItems.length > 0 ? 'border-amber-200 bg-amber-50/30' : 'border-slate-200/80'} shadow-sm">
+                        <div class="flex items-center justify-between mb-1.5">
+                            <span class="text-[11px] font-medium text-slate-500">庫齡預警 (>90天)</span>
+                            <div class="w-7 h-7 rounded-lg bg-amber-100 text-amber-600 flex items-center justify-center">
+                                <i data-lucide="zap" class="w-4 h-4"></i>
+                            </div>
+                        </div>
+                        <div class="text-xl font-bold ${ageAlertItems.length > 0 ? 'text-amber-600' : 'text-slateDark'}">${ageAlertItems.length} <span class="text-xs font-normal text-slate-500">批需補電</span></div>
+                        <div class="text-[10px] text-amber-600 font-medium mt-1">防止鉛酸電池硫化</div>
+                    </div>
+
+                    <div class="bg-white p-3.5 rounded-2xl border border-slate-200/80 shadow-sm">
+                        <div class="flex items-center justify-between mb-1.5">
+                            <span class="text-[11px] font-medium text-slate-500">舊電池回收暫存</span>
+                            <div class="w-7 h-7 rounded-lg bg-slate-100 text-slate-700 flex items-center justify-center">
+                                <i data-lucide="recycle" class="w-4 h-4"></i>
+                            </div>
+                        </div>
+                        <div class="text-xl font-bold text-slateDark">${state.recycledCount} <span class="text-xs font-normal text-slate-500">顆</span></div>
+                        <div class="text-[10px] text-slate-400 font-medium mt-1">待環保廠商清運計價</div>
+                    </div>
+                </div>
+
+                <!-- 快捷入口按鈕 -->
+                <div class="mb-6">
+                    <h2 class="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2.5 px-0.5">常用快捷作業</h2>
+                    <div class="grid grid-cols-3 gap-2.5">
+                        <button onclick="quickScanSales()" class="bg-line hover:bg-lineDark text-white p-3 rounded-2xl shadow-md shadow-line/20 flex flex-col items-center justify-center gap-1.5 active:scale-95 transition">
+                            <i data-lucide="scan-barcode" class="w-5 h-5"></i>
+                            <span class="text-xs font-bold">掃碼銷貨</span>
+                        </button>
+                        <button onclick="switchTab('purchase')" class="bg-slateDark hover:bg-slate-800 text-white p-3 rounded-2xl shadow-md flex flex-col items-center justify-center gap-1.5 active:scale-95 transition">
+                            <i data-lucide="truck" class="w-5 h-5"></i>
+                            <span class="text-xs font-bold">進貨入庫</span>
+                        </button>
+                        <button onclick="scrollToRecharge()" class="bg-white hover:bg-amber-50 text-amber-700 border border-amber-200 p-3 rounded-2xl shadow-sm flex flex-col items-center justify-center gap-1.5 active:scale-95 transition">
+                            <i data-lucide="battery-warning" class="w-5 h-5 text-amber-500"></i>
+                            <span class="text-xs font-bold">庫齡補電</span>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- 低庫存叫貨警示 -->
+                <div class="mb-6">
+                    <div class="flex items-center justify-between mb-2.5 px-0.5">
+                        <h2 class="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                            <span class="w-2 h-2 rounded-full bg-red-500"></span>
+                            低於安全水位預警 (${lowStockItems.length})
+                        </h2>
+                        <span class="text-[11px] text-slate-400">建議立即補貨</span>
+                    </div>
+                    ${lowStockItems.length === 0 ? `
+                        <div class="bg-white rounded-2xl p-4 border border-slate-200 text-center text-xs text-slate-400">
+                            <i data-lucide="check-circle" class="w-5 h-5 text-line mx-auto mb-1"></i>
+                            目前所有品項庫存皆高於安全水位
+                        </div>
+                    ` : `
+                        <div class="space-y-2.5">
+                            ${lowStockItems.map(item => `
+                                <div class="bg-white p-3.5 rounded-2xl border border-red-100 shadow-sm flex items-center justify-between gap-3">
+                                    <div>
+                                        <div class="flex items-center gap-1.5">
+                                            <span class="font-bold text-sm text-slateDark">${item.model}</span>
+                                            <span class="text-[10px] px-1.5 py-0.5 bg-slate-100 text-slate-600 rounded font-medium">${item.brand}</span>
+                                        </div>
+                                        <div class="text-xs text-red-600 font-semibold mt-1">
+                                            現有 ${item.stock} 顆 <span class="text-slate-400 font-normal">/ 安全水位 ${item.safetyStock} 顆</span>
+                                        </div>
+                                    </div>
+                                    <button onclick="quickRestock('${item.id}')" class="shrink-0 bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 px-3 py-1.5 rounded-xl text-xs font-bold active:scale-95 transition flex items-center gap-1">
+                                        <i data-lucide="plus-circle" class="w-3.5 h-3.5"></i> 一鍵叫貨
+                                    </button>
+                                </div>
+                            `).join('')}
+                        </div>
+                    `}
+                </div>
+
+                <!-- 庫齡超過 90 天補電清單 -->
+                <div id="recharge-section" class="mb-4">
+                    <div class="flex items-center justify-between mb-2.5 px-0.5">
+                        <h2 class="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                            <span class="w-2 h-2 rounded-full bg-amber-500"></span>
+                            庫齡 >90 天需檢測電壓 / 補電 (${ageAlertItems.length})
+                        </h2>
+                    </div>
+                    ${ageAlertItems.length === 0 ? `
+                        <div class="bg-white rounded-2xl p-4 border border-slate-200 text-center text-xs text-slate-400">
+                            <i data-lucide="battery-full" class="w-5 h-5 text-line mx-auto mb-1"></i>
+                            太棒了！目前無待補電的長庫齡電池
+                        </div>
+                    ` : `
+                        <div class="space-y-2.5">
+                            ${ageAlertItems.map(item => `
+                                <div class="bg-white p-3.5 rounded-2xl border border-amber-200/80 shadow-sm flex items-center justify-between gap-3">
+                                    <div>
+                                        <div class="flex items-center gap-1.5">
+                                            <span class="font-bold text-sm text-slateDark">${item.model}</span>
+                                            <span class="text-[10px] px-1.5 py-0.5 bg-amber-100 text-amber-800 rounded font-semibold">庫齡 ${item.ageDays} 天</span>
+                                        </div>
+                                        <div class="text-[11px] text-slate-500 mt-1">
+                                            ${item.brand} · 批號 <span class="font-mono font-semibold text-slate-700">${item.batch}</span> (庫存 ${item.stock})
+                                        </div>
+                                    </div>
+                                    <button onclick="completeRecharge('${item.id}')" class="shrink-0 bg-amber-500 hover:bg-amber-600 text-white px-3 py-1.5 rounded-xl text-xs font-bold shadow-sm active:scale-95 transition flex items-center gap-1">
+                                        <i data-lucide="zap" class="w-3.5 h-3.5"></i> 完成補電
+                                    </button>
+                                </div>
+                            `).join('')}
+                        </div>
+                    `}
+                </div>
+            `;
+        }
+
+        // --- 5. 頁面渲染：庫存 (Inventory) ---
+        function renderInventory() {
+            const categories = ['全部', '日規汽車', '歐規汽車', '機車電池', '低庫存警示'];
+            const filtered = state.batteries.filter(b => {
+                const matchSearch = b.model.toLowerCase().includes(state.searchQuery.toLowerCase()) ||
+                                    b.brand.toLowerCase().includes(state.searchQuery.toLowerCase());
+                if (!matchSearch) return false;
+                if (state.categoryFilter === '全部') return true;
+                if (state.categoryFilter === '低庫存警示') return b.stock <= b.safetyStock;
+                return b.category === state.categoryFilter;
+            });
+
+            return `
+                <!-- 搜尋列 -->
+                <div class="relative mb-3">
+                    <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2"></i>
+                    <input type="text"
+                        value="${state.searchQuery}"
+                        oninput="handleSearch(this.value)"
+                        placeholder="搜尋型號 (如 55B24L、Q85) 或品牌..."
+                        class="w-full bg-white pl-10 pr-4 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-line focus:ring-2 focus:ring-line/20 transition">
+                </div>
+
+                <!-- 分類篩選標籤 -->
+                <div class="flex gap-2 overflow-x-auto no-scrollbar pb-3 mb-2">
+                    ${categories.map(cat => `
+                        <button onclick="setCategoryFilter('${cat}')"
+                            class="shrink-0 px-3 py-1.5 rounded-full text-xs font-semibold transition ${state.categoryFilter === cat ? 'bg-slateDark text-white shadow-sm' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'}">
+                            ${cat === '低庫存警示' ? '⚠️ ' + cat : cat}
+                        </button>
+                    `).join('')}
+                </div>
+
+                <!-- 電池品項列表 -->
+                <div class="space-y-3">
+                    ${filtered.length === 0 ? `
+                        <div class="bg-white rounded-2xl p-8 text-center text-slate-400 text-sm border border-slate-200">
+                            找不到符合條件的電池品項
+                        </div>
+                    ` : filtered.map(b => {
+                        const isLow = b.stock <= b.safetyStock;
+                        const pct = Math.min(100, Math.round((b.stock / (b.safetyStock * 2)) * 100));
+                        return `
+                            <div onclick="openStocktakeSheet('${b.id}')" class="bg-white p-4 rounded-2xl border ${isLow ? 'border-red-200' : 'border-slate-200/80'} shadow-sm active:scale-[0.99] transition cursor-pointer">
+                                <div class="flex items-start justify-between mb-2">
+                                    <div>
+                                        <div class="flex items-center gap-2">
+                                            <span class="text-base font-bold text-slateDark">${b.model}</span>
+                                            <span class="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-slate-100 text-slate-600">${b.brand}</span>
+                                        </div>
+                                        <div class="flex items-center gap-2 mt-1 text-[11px] text-slate-400">
+                                            <span>${b.category}</span>
+                                            <span>·</span>
+                                            <span>批號 ${b.batch}</span>
+                                            ${b.ageDays > 90 && b.needsCharge ? `<span class="text-amber-600 font-bold bg-amber-50 px-1.5 py-0.5 rounded">庫齡 ${b.ageDays}天 需補電</span>` : `<span>庫齡 ${b.ageDays}天</span>`}
+                                        </div>
+                                    </div>
+                                    <div class="text-right">
+                                        <div class="text-sm font-bold text-line">${formatCurrency(b.price)}</div>
+                                        <div class="text-[10px] text-slate-400">建議售價</div>
+                                    </div>
+                                </div>
+
+                                <!-- 庫存進度條 -->
+                                <div class="mt-3 pt-2.5 border-t border-slate-100">
+                                    <div class="flex items-center justify-between text-xs mb-1.5">
+                                        <span class="font-medium ${isLow ? 'text-red-600' : 'text-slate-600'}">
+                                            現有庫存：<strong class="text-sm">${b.stock}</strong> 顆
+                                            ${isLow ? '<span class="ml-1 text-[10px] bg-red-100 text-red-600 px-1.5 py-0.5 rounded font-bold">低水位</span>' : ''}
+                                        </span>
+                                        <span class="text-[11px] text-slate-400">安全水位 ${b.safetyStock} 顆 · 點擊盤點</span>
+                                    </div>
+                                    <div class="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                                        <div class="h-full rounded-full transition-all duration-300 ${isLow ? 'bg-red-500' : 'bg-line'}" style="width: ${pct}%"></div>
+                                    </div>
+                                </div>
+                            </div>
+                        `;
+                    }).join('')}
+                </div>
+            `;
+        }
+
+        // --- 6. 頁面渲染：銷貨 (Sales & Recycle & E-Warranty) ---
+        function renderSales() {
+            const selectedBat = state.batteries.find(b => b.id === state.salesForm.batteryId) || state.batteries[0];
+            const subtotal = selectedBat.price * state.salesForm.qty;
+            const discount = state.salesForm.hasRecycle ? recycleOptions[state.salesForm.recycleType].discount : 0;
+            const finalTotal = Math.max(0, subtotal - discount);
+
+            return `
+                <!-- 模擬掃描條碼按鈕 -->
+                <button onclick="triggerMockScan()" class="w-full mb-4 bg-slateDark hover:bg-slate-800 text-white p-4 rounded-2xl shadow-md flex items-center justify-between active:scale-[0.98] transition">
+                    <div class="flex items-center gap-3">
+                        <div class="w-10 h-10 rounded-xl bg-line/20 text-line flex items-center justify-center">
+                            <i data-lucide="scan-line" class="w-6 h-6"></i>
+                        </div>
+                        <div class="text-left">
+                            <div class="text-sm font-bold">開啟 LINE 相機掃描電池條碼</div>
+                            <div class="text-[11px] text-slate-300">自動帶入型號、批號與建議售價</div>
+                        </div>
+                    </div>
+                    <i data-lucide="chevron-right" class="w-5 h-5 text-slate-400"></i>
+                </button>
+
+                <!-- 銷貨表單卡片 -->
+                <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+                    <div>
+                        <label class="block text-xs font-bold text-slate-600 mb-1.5">選擇出貨電池型號</label>
+                        <select onchange="updateSalesField('batteryId', this.value)" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-sm font-semibold text-slateDark focus:outline-none focus:border-line">
+                            ${state.batteries.map(b => `
+                                <option value="${b.id}" ${b.id === state.salesForm.batteryId ? 'selected' : ''}>
+                                    ${b.model} (${b.brand}) - 庫存:${b.stock} · ${formatCurrency(b.price)}
+                                </option>
+                            `).join('')}
+                        </select>
+                    </div>
+
+                    <div class="grid grid-cols-2 gap-3">
+                        <div>
+                            <label class="block text-xs font-bold text-slate-600 mb-1.5">出貨數量</label>
+                            <div class="flex items-center border border-slate-200 rounded-xl bg-slate-50 overflow-hidden">
+                                <button onclick="updateSalesField('qty', Math.max(1, state.salesForm.qty - 1))" class="px-3.5 py-2.5 text-slate-600 hover:bg-slate-200 font-bold">-</button>
+                                <input type="number" readonly value="${state.salesForm.qty}" class="w-full text-center bg-transparent text-sm font-bold text-slateDark focus:outline-none">
+                                <button onclick="updateSalesField('qty', Math.min(${Math.max(1, selectedBat.stock)}, state.salesForm.qty + 1))" class="px-3.5 py-2.5 text-slate-600 hover:bg-slate-200 font-bold">+</button>
+                            </div>
+                        </div>
+                        <div>
+                            <label class="block text-xs font-bold text-slate-600 mb-1.5">電子保固期限</label>
+                            <select onchange="updateSalesField('warrantyMonths', Number(this.value))" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-sm font-semibold text-slateDark focus:outline-none focus:border-line">
+                                <option value="12" ${state.salesForm.warrantyMonths === 12 ? 'selected' : ''}>12 個月 (標準)</option>
+                                <option value="18" ${state.salesForm.warrantyMonths === 18 ? 'selected' : ''}>18 個月 (高階)</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div>
+                        <label class="block text-xs font-bold text-slate-600 mb-1.5">車牌號碼 / 客戶或保修廠名稱</label>
+                        <input type="text" value="${state.salesForm.customer}" oninput="state.salesForm.customer = this.value" placeholder="例如：ABC-1234 或 冠宇汽車保修" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm focus:outline-none focus:border-line">
+                    </div>
+
+                    <!-- 舊電池回收折抵開關 (電池業專屬) -->
+                    <div class="p-3.5 rounded-xl border ${state.salesForm.hasRecycle ? 'bg-line/5 border-line/40' : 'bg-slate-50 border-slate-200'} transition">
+                        <div class="flex items-center justify-between">
+                            <div class="flex items-center gap-2">
+                                <i data-lucide="recycle" class="w-4 h-4 ${state.salesForm.hasRecycle ? 'text-line' : 'text-slate-400'}"></i>
+                                <span class="text-xs font-bold text-slateDark">舊電池回收折抵 (庫存自動 +1)</span>
+                            </div>
+                            <button onclick="updateSalesField('hasRecycle', !state.salesForm.hasRecycle)" class="w-11 h-6 rounded-full transition-colors p-0.5 ${state.salesForm.hasRecycle ? 'bg-line' : 'bg-slate-300'}">
+                                <div class="w-5 h-5 rounded-full bg-white shadow transform transition-transform ${state.salesForm.hasRecycle ? 'translate-x-5' : 'translate-x-0'}"></div>
+                            </button>
+                        </div>
+
+                        ${state.salesForm.hasRecycle ? `
+                            <div class="mt-3 pt-3 border-t border-line/20">
+                                <label class="block text-[11px] font-medium text-slate-600 mb-1.5">回收舊品規格與折抵金額</label>
+                                <div class="grid grid-cols-3 gap-1.5">
+                                    ${Object.entries(recycleOptions).map(([key, opt]) => `
+                                        <button onclick="updateSalesField('recycleType', '${key}')" class="p-2 rounded-lg text-center border text-[11px] transition ${state.salesForm.recycleType === key ? 'bg-line text-white border-line font-bold' : 'bg-white text-slate-600 border-slate-200'}">
+                                            <div class="truncate">${opt.label.replace('舊電池','')}</div>
+                                            <div class="font-bold">-${formatCurrency(opt.discount)}</div>
+                                        </button>
+                                    `).join('')}
+                                </div>
+                            </div>
+                        ` : ''}
+                    </div>
+
+                    <!-- 結帳金額明細 -->
+                    <div class="bg-slate-50 p-3.5 rounded-xl space-y-1.5 text-xs">
+                        <div class="flex justify-between text-slate-500">
+                            <span>電池小計 (${selectedBat.model} × ${state.salesForm.qty})</span>
+                            <span>${formatCurrency(subtotal)}</span>
+                        </div>
+                        ${state.salesForm.hasRecycle ? `
+                            <div class="flex justify-between text-line font-medium">
+                                <span>舊電池回收折抵</span>
+                                <span>-${formatCurrency(discount)}</span>
+                            </div>
+                        ` : ''}
+                        <div class="flex justify-between items-center pt-2 border-t border-slate-200 text-sm font-bold text-slateDark">
+                            <span>應收總金額</span>
+                            <span class="text-lg text-line">${formatCurrency(finalTotal)}</span>
+                        </div>
+                    </div>
+
+                    <button onclick="submitSale()" class="w-full py-3.5 bg-line hover:bg-lineDark text-white font-bold rounded-xl shadow-lg shadow-line/25 active:scale-[0.98] transition flex items-center justify-center gap-2 text-sm">
+                        <i data-lucide="send" class="w-4 h-4"></i>
+                        確認出貨並發送 LINE 保固卡
+                    </button>
+                </div>
+            `;
+        }
+
+        // --- 7. 頁面渲染：進貨 (Purchase) ---
+        function renderPurchase() {
+            const suppliers = ['台灣湯淺 YUASA', '台灣杰士 GS', '愛馬龍總代理', '華達 VARTA 代理'];
+            const totalCost = state.purchaseForm.qty * state.purchaseForm.unitCost;
+
+            return `
+                <div class="mb-3 px-0.5">
+                    <h2 class="text-base font-bold text-slateDark">採購入庫作業</h2>
+                    <p class="text-xs text-slate-500">入庫後將即時更新門市庫存與製造批號</p>
+                </div>
+
+                <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+                    <div>
+                        <label class="block text-xs font-bold text-slate-600 mb-1.5">供應商 / 原廠代理</label>
+                        <select onchange="state.purchaseForm.supplier = this.value" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-sm font-semibold text-slateDark focus:outline-none focus:border-line">
+                            ${suppliers.map(s => `<option value="${s}" ${s === state.purchaseForm.supplier ? 'selected' : ''}>${s}</option>`).join('')}
+                        </select>
+                    </div>
+
+                    <div>
+                        <label class="block text-xs font-bold text-slate-600 mb-1.5">入庫電池型號</label>
+                        <select onchange="handlePurchaseBatteryChange(this.value)" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-sm font-semibold text-slateDark focus:outline-none focus:border-line">
+                            ${state.batteries.map(b => `
+                                <option value="${b.id}" ${b.id === state.purchaseForm.batteryId ? 'selected' : ''}>
+                                    ${b.model} (${b.brand}) · 現有 ${b.stock} 顆
+                                </option>
+                            `).join('')}
+                        </select>
+                    </div>
+
+                    <div class="grid grid-cols-2 gap-3">
+                        <div>
+                            <label class="block text-xs font-bold text-slate-600 mb-1.5">入庫數量 (顆)</label>
+                            <input type="number" min="1" value="${state.purchaseForm.qty}" oninput="updatePurchaseCalc('qty', this.value)" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-sm font-bold text-slateDark focus:outline-none focus:border-line">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-bold text-slate-600 mb-1.5">進貨單價 ($)</label>
+                            <input type="number" min="0" value="${state.purchaseForm.unitCost}" oninput="updatePurchaseCalc('unitCost', this.value)" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-sm font-bold text-slateDark focus:outline-none focus:border-line">
+                        </div>
+                    </div>
+
+                    <div>
+                        <label class="block text-xs font-bold text-slate-600 mb-1.5">製造批號 / 週期 (例：26W48)</label>
+                        <input type="text" value="${state.purchaseForm.batch}" oninput="state.purchaseForm.batch = this.value" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm font-mono font-bold text-slateDark focus:outline-none focus:border-line">
+                        <p class="text-[11px] text-slate-400 mt-1">※ 新批號入庫將自動重置該品項庫齡預警</p>
+                    </div>
+
+                    <div class="bg-slate-50 p-3.5 rounded-xl flex items-center justify-between">
+                        <span class="text-xs font-medium text-slate-500">本次採購總金額</span>
+                        <span id="purchase-total-display" class="text-lg font-bold text-slateDark">${formatCurrency(totalCost)}</span>
+                    </div>
+
+                    <button onclick="submitPurchase()" class="w-full py-3.5 bg-slateDark hover:bg-slate-800 text-white font-bold rounded-xl shadow-lg active:scale-[0.98] transition flex items-center justify-center gap-2 text-sm">
+                        <i data-lucide="package-check" class="w-4 h-4 text-line"></i>
+                        確認入庫並更新庫存
+                    </button>
+                </div>
+            `;
+        }
+
+        // --- 8. 頁面渲染：紀錄 (Logs) ---
+        function renderLogs() {
+            const filters = [
+                { key: '全部', label: '全部' },
+                { key: 'sales', label: '銷貨' },
+                { key: 'purchase', label: '進貨' },
+                { key: 'adjust', label: '盤點調整' },
+                { key: 'recycle', label: '舊電池回收' }
+            ];
+
+            const typeMeta = {
+                sales: { label: '銷貨', badge: 'bg-line/15 text-lineDark', icon: 'shopping-bag' },
+                purchase: { label: '進貨', badge: 'bg-sky-100 text-sky-700', icon: 'truck' },
+                adjust: { label: '盤點調整', badge: 'bg-amber-100 text-amber-700', icon: 'sliders-horizontal' },
+                recycle: { label: '舊電池回收', badge: 'bg-slate-200 text-slate-700', icon: 'recycle' }
+            };
+
+            const filteredLogs = state.logs.filter(l => state.logFilter === '全部' || l.type === state.logFilter);
+
+            return `
+                <div class="flex gap-2 overflow-x-auto no-scrollbar pb-3 mb-2">
+                    ${filters.map(f => `
+                        <button onclick="setLogFilter('${f.key}')"
+                            class="shrink-0 px-3 py-1.5 rounded-full text-xs font-semibold transition ${state.logFilter === f.key ? 'bg-slateDark text-white shadow-sm' : 'bg-white text-slate-600 border border-slate-200'}">
+                            ${f.label}
+                        </button>
+                    `).join('')}
+                </div>
+
+                <div class="space-y-3">
+                    ${filteredLogs.map(log => {
+                        const meta = typeMeta[log.type] || typeMeta.adjust;
+                        const isPos = log.qtyChange > 0;
+                        return `
+                            <div class="bg-white p-3.5 rounded-2xl border border-slate-200/80 shadow-sm">
+                                <div class="flex items-center justify-between mb-1.5">
+                                    <div class="flex items-center gap-2">
+                                        <span class="text-[10px] font-bold px-2 py-0.5 rounded-md ${meta.badge}">${meta.label}</span>
+                                        <span class="text-[11px] text-slate-400">${log.time}</span>
+                                    </div>
+                                    <span class="text-xs font-bold ${isPos ? 'text-sky-600' : 'text-red-500'}">
+                                        ${isPos ? '+' : ''}${log.qtyChange} 顆
+                                    </span>
+                                </div>
+                                <div class="flex items-center justify-between">
+                                    <div class="font-bold text-sm text-slateDark">${log.model}</div>
+                                    ${log.amount !== 0 ? `<div class="text-xs font-bold ${log.amount > 0 ? 'text-slateDark' : 'text-line'}">${log.amount > 0 ? formatCurrency(log.amount) : '-' + formatCurrency(Math.abs(log.amount))}</div>` : ''}
+                                </div>
+                                <div class="text-[11px] text-slate-500 mt-1.5 pt-1.5 border-t border-slate-100 flex justify-between">
+                                    <span>${log.note}</span>
+                                    <span class="text-slate-400 shrink-0 ml-2">${log.operator}</span>
+                                </div>
+                            </div>
+                        `;
+                    }).join('')}
+                </div>
+            `;
+        }
+
+        // --- 9. 互動操作函式 ---
+
+        // 總覽快捷
+        function filterLowStockAndGo() {
+            state.categoryFilter = '低庫存警示';
+            switchTab('inventory');
+        }
+
+        function quickScanSales() {
+            switchTab('sales');
+            setTimeout(() => triggerMockScan(), 150);
+        }
+
+        function scrollToRecharge() {
+            const el = document.getElementById('recharge-section');
+            if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+
+        function quickRestock(batteryId) {
+            const bat = state.batteries.find(b => b.id === batteryId);
+            if (bat) {
+                state.purchaseForm.batteryId = bat.id;
+                state.purchaseForm.unitCost = bat.cost;
+                state.purchaseForm.qty = Math.max(5, bat.safetyStock * 2 - bat.stock);
+            }
+            switchTab('purchase');
+            showToast(`已帶入 ${bat.model} 建議補貨數量`, 'info');
+        }
+
+        function completeRecharge(batteryId) {
+            const bat = state.batteries.find(b => b.id === batteryId);
+            if (!bat) return;
+            bat.needsCharge = false;
+            bat.ageDays = 0; // 重置補電計時
+            state.logs.unshift({
+                id: 'LOG-' + Date.now(),
+                time: getCurrentTimeStr(),
+                type: 'adjust',
+                model: bat.model,
+                qtyChange: 0,
+                amount: 0,
+                note: `完成庫齡補電與電壓檢測 (批號 ${bat.batch} · 12.7V 正常)`,
+                operator: '王技師'
+            });
+            showToast(`${bat.model} 已完成補電並更新狀態！`, 'success');
+            renderCurrentTab();
+        }
+
+        // 庫存搜尋與篩選
+        function handleSearch(val) {
+            state.searchQuery = val;
+            renderCurrentTab();
+            // 保持輸入框焦點
+            const input = document.querySelector('input[type="text"]');
+            if (input) {
+                input.focus();
+                input.setSelectionRange(val.length, val.length);
+            }
+        }
+
+        function setCategoryFilter(cat) {
+            state.categoryFilter = cat;
+            renderCurrentTab();
+        }
+
+        function setLogFilter(filter) {
+            state.logFilter = filter;
+            renderCurrentTab();
+        }
+
+        // 底部抽屜：快速盤點調整
+        let activeStocktakeId = null;
+        function openStocktakeSheet(batteryId) {
+            const bat = state.batteries.find(b => b.id === batteryId);
+            if (!bat) return;
+            activeStocktakeId = batteryId;
+
+            const content = document.getElementById('stocktake-content');
+            content.innerHTML = `
+                <div class="flex items-start justify-between mb-4">
+                    <div>
+                        <span class="text-[11px] font-bold px-2 py-0.5 bg-slate-100 text-slate-600 rounded">${bat.brand} · ${bat.category}</span>
+                        <h3 class="text-xl font-bold text-slateDark mt-1">${bat.model}</h3>
+                        <p class="text-xs text-slate-400">批號 ${bat.batch} · 進價 ${formatCurrency(bat.cost)} / 售價 ${formatCurrency(bat.price)}</p>
+                    </div>
+                    <button onclick="closeStocktakeSheet()" class="p-1.5 bg-slate-100 rounded-full text-slate-500">
+                        <i data-lucide="x" class="w-4 h-4"></i>
+                    </button>
+                </div>
+
+                <div class="bg-slate-50 p-4 rounded-2xl border border-slate-200 mb-4">
+                    <div class="text-xs font-bold text-slateDark mb-3 flex items-center gap-1.5">
+                        <i data-lucide="clipboard-check" class="w-4 h-4 text-line"></i> 快速盤點調整
+                    </div>
+                    <div class="grid grid-cols-2 gap-3 mb-3">
+                        <div class="bg-white p-2.5 rounded-xl border border-slate-200 text-center">
+                            <div class="text-[10px] text-slate-400">帳面庫存</div>
+                            <div class="text-lg font-bold text-slateDark">${bat.stock} 顆</div>
+                        </div>
+                        <div class="bg-white p-2.5 rounded-xl border border-line text-center">
+                            <div class="text-[10px] text-line font-bold">實際盤點數量</div>
+                            <input id="stocktake-actual-input" type="number" min="0" value="${bat.stock}" oninput="updateStocktakeDiff(${bat.stock})" class="w-full text-center text-lg font-bold text-slateDark focus:outline-none">
+                        </div>
+                    </div>
+                    <div id="stocktake-diff-label" class="text-center text-xs font-bold text-slate-500 mb-3">盤點差異：0 顆 (帳實相符)</div>
+                    <input id="stocktake-reason" type="text" placeholder="備註原因 (例：門市抽盤、瑕疵品退回)" class="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs focus:outline-none focus:border-line">
+                </div>
+
+                <div class="grid grid-cols-2 gap-2.5">
+                    <button onclick="closeStocktakeSheet()" class="py-3 bg-slate-100 text-slate-600 font-bold rounded-xl text-xs">取消</button>
+                    <button onclick="submitStocktake()" class="py-3 bg-slateDark text-white font-bold rounded-xl text-xs shadow-md active:scale-95 transition">確認寫入盤點</button>
+                </div>
+            `;
+            document.getElementById('stocktake-sheet').classList.remove('hidden');
+            lucide.createIcons();
+        }
+
+        function updateStocktakeDiff(bookStock) {
+            const actual = Number(document.getElementById('stocktake-actual-input').value);
+            const diff = actual - bookStock;
+            const label = document.getElementById('stocktake-diff-label');
+            if (diff === 0) {
+                label.className = 'text-center text-xs font-bold text-slate-500 mb-3';
+                label.textContent = '盤點差異：0 顆 (帳實相符)';
+            } else if (diff > 0) {
+                label.className = 'text-center text-xs font-bold text-line mb-3';
+                label.textContent = `盤點差異：+${diff} 顆 (盤盈)`;
+            } else {
+                label.className = 'text-center text-xs font-bold text-red-600 mb-3';
+                label.textContent = `盤點差異：${diff} 顆 (盤虧)`;
+            }
+        }
+
+        function submitStocktake() {
+            const bat = state.batteries.find(b => b.id === activeStocktakeId);
+            if (!bat) return;
+            const actual = Math.max(0, Number(document.getElementById('stocktake-actual-input').value));
+            const reason = document.getElementById('stocktake-reason').value.trim() || '門市日常盤點調整';
+            const diff = actual - bat.stock;
+
+            if (diff === 0) {
+                showToast('帳實相符，無需異動庫存', 'info');
+                closeStocktakeSheet();
+                return;
+            }
+
+            bat.stock = actual;
+            state.logs.unshift({
+                id: 'LOG-' + Date.now(),
+                time: getCurrentTimeStr(),
+                type: 'adjust',
+                model: bat.model,
+                qtyChange: diff,
+                amount: 0,
+                note: `${diff > 0 ? '盤盈' : '盤虧'}：${reason}`,
+                operator: '王技師'
+            });
+
+            closeStocktakeSheet();
+            showToast(`${bat.model} 盤點完成 (${diff > 0 ? '+' : ''}${diff} 顆)`, 'success');
+            renderCurrentTab();
+        }
+
+        function closeStocktakeSheet() {
+            document.getElementById('stocktake-sheet').classList.add('hidden');
+        }
+
+        // 銷貨相關操作
+        function updateSalesField(field, value) {
+            state.salesForm[field] = value;
+            if (field === 'batteryId') {
+                state.salesForm.qty = 1;
+            }
+            renderCurrentTab();
+        }
+
+        function triggerMockScan() {
+            const overlay = document.getElementById('scanner-overlay');
+            overlay.classList.remove('hidden');
+            lucide.createIcons();
+
+            setTimeout(() => {
+                overlay.classList.add('hidden');
+                // 隨機挑選一顆有庫存的電池
+                const available = state.batteries.filter(b => b.stock > 0);
+                const picked = available[Math.floor(Math.random() * available.length)] || state.batteries[0];
+                state.salesForm.batteryId = picked.id;
+                state.salesForm.qty = 1;
+                showToast(`掃碼成功！已帶入 ${picked.model} (${picked.brand})`, 'success');
+                renderCurrentTab();
+            }, 1200);
+        }
+
+        function submitSale() {
+            const bat = state.batteries.find(b => b.id === state.salesForm.batteryId);
+            if (!bat) return;
+            if (bat.stock < state.salesForm.qty) {
+                showToast(`庫存不足！${bat.model} 僅剩 ${bat.stock} 顆`, 'error');
+                return;
+            }
+
+            const customerName = state.salesForm.customer.trim() || '現場零售車主';
+            const subtotal = bat.price * state.salesForm.qty;
+            const discount = state.salesForm.hasRecycle ? recycleOptions[state.salesForm.recycleType].discount : 0;
+            const finalTotal = Math.max(0, subtotal - discount);
+
+            // 1. 扣除庫存 & 更新營業額
+            bat.stock -= state.salesForm.qty;
+            state.todaySalesAmount += finalTotal;
+
+            // 2. 寫入銷貨紀錄
+            state.logs.unshift({
+                id: 'LOG-' + Date.now(),
+                time: getCurrentTimeStr(),
+                type: 'sales',
+                model: bat.model,
+                qtyChange: -state.salesForm.qty,
+                amount: finalTotal,
+                note: `${customerName} · 保固 ${state.salesForm.warrantyMonths} 個月${state.salesForm.hasRecycle ? ` (含舊電池折抵 -$${discount})` : ''}`,
+                operator: '王技師'
+            });
+
+            // 3. 若有舊電池回收，更新回收數並寫入紀錄
+            if (state.salesForm.hasRecycle) {
+                state.recycledCount += 1;
+                state.logs.unshift({
+                    id: 'LOG-' + (Date.now() + 1),
+                    time: getCurrentTimeStr(),
+                    type: 'recycle',
+                    model: recycleOptions[state.salesForm.recycleType].label,
+                    qtyChange: +1,
+                    amount: -discount,
+                    note: `配合 ${customerName} 銷貨回收`,
+                    operator: '王技師'
+                });
+            }
+
+            // 4. 顯示 LINE 電子保固卡預覽
+            showWarrantyModal({
+                model: bat.model,
+                brand: bat.brand,
+                batch: bat.batch,
+                customer: customerName,
+                warrantyMonths: state.salesForm.warrantyMonths,
+                finalTotal: finalTotal
+            });
+
+            // 重置客戶欄位
+            state.salesForm.customer = '';
+            renderCurrentTab();
+        }
+
+        function showWarrantyModal(data) {
+            const today = new Date();
+            const expire = new Date();
+            expire.setMonth(expire.getMonth() + data.warrantyMonths);
+            const fmt = d => `${d.getFullYear()}/${String(d.getMonth()+1).padStart(2,'0')}/${String(d.getDate()).padStart(2,'0')}`;
+
+            const cardBody = document.getElementById('warranty-card-body');
+            cardBody.innerHTML = `
+                <div class="bg-slateDark text-white p-4 relative overflow-hidden">
+                    <div class="flex items-center justify-between">
+                        <span class="text-[10px] font-bold tracking-widest text-line uppercase">電子保固憑證</span>
+                        <span class="text-[10px] bg-white/10 px-2 py-0.5 rounded-full">合力發電池</span>
+                    </div>
+                    <h3 class="text-lg font-bold mt-1">${data.brand} ${data.model}</h3>
+                    <p class="text-xs text-slate-300 mt-0.5">保固期限：${data.warrantyMonths} 個月</p>
+                </div>
+                <div class="p-4 space-y-2.5 text-xs">
+                    <div class="flex justify-between py-1 border-b border-slate-100">
+                        <span class="text-slate-400">車牌 / 車主</span>
+                        <span class="font-bold text-slateDark">${data.customer}</span>
+                    </div>
+                    <div class="flex justify-between py-1 border-b border-slate-100">
+                        <span class="text-slate-400">製造批號</span>
+                        <span class="font-mono font-bold text-slateDark">${data.batch}</span>
+                    </div>
+                    <div class="flex justify-between py-1 border-b border-slate-100">
+                        <span class="text-slate-400">安裝日期</span>
+                        <span class="font-medium text-slateDark">${fmt(today)}</span>
+                    </div>
+                    <div class="flex justify-between py-1 border-b border-slate-100">
+                        <span class="text-slate-400">保固到期日</span>
+                        <span class="font-bold text-line">${fmt(expire)}</span>
+                    </div>
+                    <div class="flex justify-between py-1">
+                        <span class="text-slate-400">實付金額</span>
+                        <span class="font-bold text-slateDark">${formatCurrency(data.finalTotal)}</span>
+                    </div>
+                    <div class="mt-3 bg-slate-50 p-2.5 rounded-xl text-[10px] text-slate-500 leading-relaxed">
+                        感謝您選擇合力發電池！本保固卡已綁定您的 LINE 帳號，日後回廠免費健檢與保固出險出示本畫面即可。
+                    </div>
+                </div>
+            `;
+            document.getElementById('warranty-modal').classList.remove('hidden');
+            lucide.createIcons();
+        }
+
+        function closeWarrantyModal() {
+            document.getElementById('warranty-modal').classList.add('hidden');
+        }
+
+        // 進貨相關操作
+        function handlePurchaseBatteryChange(batId) {
+            state.purchaseForm.batteryId = batId;
+            const bat = state.batteries.find(b => b.id === batId);
+            if (bat) state.purchaseForm.unitCost = bat.cost;
+            renderCurrentTab();
+        }
+
+        function updatePurchaseCalc(field, val) {
+            state.purchaseForm[field] = Math.max(0, Number(val));
+            const total = state.purchaseForm.qty * state.purchaseForm.unitCost;
+            const el = document.getElementById('purchase-total-display');
+            if (el) el.textContent = formatCurrency(total);
+        }
+
+        function submitPurchase() {
+            const bat = state.batteries.find(b => b.id === state.purchaseForm.batteryId);
+            if (!bat) return;
+            if (state.purchaseForm.qty <= 0) {
+                showToast('請輸入大於 0 的入庫數量', 'error');
+                return;
+            }
+
+            const totalCost = state.purchaseForm.qty * state.purchaseForm.unitCost;
+            bat.stock += state.purchaseForm.qty;
+            bat.batch = state.purchaseForm.batch.trim() || bat.batch;
+            bat.ageDays = 0;
+            bat.needsCharge = false;
+
+            state.logs.unshift({
+                id: 'LOG-' + Date.now(),
+                time: getCurrentTimeStr(),
+                type: 'purchase',
+                model: bat.model,
+                qtyChange: +state.purchaseForm.qty,
+                amount: totalCost,
+                note: `${state.purchaseForm.supplier} 進貨 · 批號 ${bat.batch}`,
+                operator: '王技師'
+            });
+
+            showToast(`${bat.model} 已入庫 +${state.purchaseForm.qty} 顆！`, 'success');
+            switchTab('inventory');
+        }
+
+        // --- 10. 初始化應用程式 ---
+        window.onload = function () {
+            updateNavUI();
+            renderCurrentTab();
+        };
+    </script>
+</body>
+</html>

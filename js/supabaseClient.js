@@ -1,0 +1,210 @@
+// Supabase 資料存取層 (hlf_ 獨立命名空間)
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.4';
+import { DEFAULT_CONFIG } from './config.js';
+
+export const supabase = createClient(DEFAULT_CONFIG.supabaseUrl, DEFAULT_CONFIG.supabaseKey, {
+  auth: { persistSession: false },
+});
+
+// 讀取完整初始資料
+export async function fetchAllData() {
+  const [
+    batteriesRes,
+    suppliersRes,
+    logsRes,
+    warrantiesRes,
+    settlementsRes,
+    staffRes,
+    settingsRes,
+  ] = await Promise.all([
+    supabase.from('hlf_batteries').select('*').eq('is_active', true).order('sku_code', { ascending: true }),
+    supabase.from('hlf_suppliers').select('*').eq('is_active', true).order('name', { ascending: true }),
+    supabase.from('hlf_inventory_logs').select('*').order('created_at', { ascending: false }).limit(200),
+    supabase.from('hlf_warranties').select('*').order('created_at', { ascending: false }).limit(150),
+    supabase.from('hlf_recycle_settlements').select('*').order('settled_at', { ascending: false }).limit(50),
+    supabase.from('hlf_staff').select('*').eq('is_active', true).order('created_at', { ascending: true }),
+    supabase.from('hlf_settings').select('*'),
+  ]);
+
+  const errors = [
+    batteriesRes.error,
+    suppliersRes.error,
+    logsRes.error,
+    warrantiesRes.error,
+    settlementsRes.error,
+    staffRes.error,
+    settingsRes.error,
+  ].filter(Boolean);
+
+  if (errors.length > 0) {
+    throw new Error(errors.map((e) => e.message).join(' | '));
+  }
+
+  const settingsMap = {};
+  (settingsRes.data || []).forEach((row) => {
+    settingsMap[row.key] = row.value;
+  });
+
+  return {
+    batteries: batteriesRes.data || [],
+    suppliers: suppliersRes.data || [],
+    logs: logsRes.data || [],
+    warranties: warrantiesRes.data || [],
+    settlements: settlementsRes.data || [],
+    staff: staffRes.data || [],
+    recyclePending: settingsMap.recycle_pending || { car_std: 0, car_lg: 0, moto: 0, total: 0 },
+    storeConfig: {
+      storeName: DEFAULT_CONFIG.storeName,
+      liffId: DEFAULT_CONFIG.defaultLiffId,
+      n8nWebhookUrl: DEFAULT_CONFIG.defaultN8nWebhookUrl,
+      lineNotifyTargetId: '',
+      ...(settingsMap.store_config || {}),
+    },
+  };
+}
+
+// 電池品項 CRUD
+export async function upsertBattery(payload) {
+  if (payload.id) {
+    const { id, ...fields } = payload;
+    const { data, error } = await supabase
+      .from('hlf_batteries')
+      .update(fields)
+      .eq('id', id)
+      .select()
+      .single();
+    if (error) throw error;
+    return data;
+  }
+  const { data, error } = await supabase
+    .from('hlf_batteries')
+    .insert(payload)
+    .select()
+    .single();
+  if (error) throw error;
+  return data;
+}
+
+export async function archiveBattery(id) {
+  const { error } = await supabase
+    .from('hlf_batteries')
+    .update({ is_active: false })
+    .eq('id', id);
+  if (error) throw error;
+}
+
+export async function updateBatteryFields(id, fields) {
+  const { data, error } = await supabase
+    .from('hlf_batteries')
+    .update(fields)
+    .eq('id', id)
+    .select()
+    .single();
+  if (error) throw error;
+  return data;
+}
+
+// 異動紀錄
+export async function insertLog(logEntry) {
+  const { data, error } = await supabase
+    .from('hlf_inventory_logs')
+    .insert(logEntry)
+    .select()
+    .single();
+  if (error) throw error;
+  return data;
+}
+
+// 電子保固卡
+export async function insertWarranty(warrantyEntry) {
+  const { data, error } = await supabase
+    .from('hlf_warranties')
+    .insert(warrantyEntry)
+    .select()
+    .single();
+  if (error) throw error;
+  return data;
+}
+
+// 供應商 CRUD
+export async function upsertSupplier(payload) {
+  if (payload.id) {
+    const { id, ...fields } = payload;
+    const { data, error } = await supabase
+      .from('hlf_suppliers')
+      .update(fields)
+      .eq('id', id)
+      .select()
+      .single();
+    if (error) throw error;
+    return data;
+  }
+  const { data, error } = await supabase
+    .from('hlf_suppliers')
+    .insert(payload)
+    .select()
+    .single();
+  if (error) throw error;
+  return data;
+}
+
+export async function archiveSupplier(id) {
+  const { error } = await supabase
+    .from('hlf_suppliers')
+    .update({ is_active: false })
+    .eq('id', id);
+  if (error) throw error;
+}
+
+// 舊電池回收清運結算
+export async function insertRecycleSettlement(settlement) {
+  const { data, error } = await supabase
+    .from('hlf_recycle_settlements')
+    .insert(settlement)
+    .select()
+    .single();
+  if (error) throw error;
+  return data;
+}
+
+// 系統設定更新 (recycle_pending / store_config)
+export async function saveSetting(key, value) {
+  const { error } = await supabase
+    .from('hlf_settings')
+    .upsert({ key, value }, { onConflict: 'key' });
+  if (error) throw error;
+}
+
+// 員工角色管理
+export async function upsertStaff(payload) {
+  if (payload.id) {
+    const { id, ...fields } = payload;
+    const { data, error } = await supabase
+      .from('hlf_staff')
+      .update(fields)
+      .eq('id', id)
+      .select()
+      .single();
+    if (error) throw error;
+    return data;
+  }
+  const { data, error } = await supabase
+    .from('hlf_staff')
+    .insert(payload)
+    .select()
+    .single();
+  if (error) throw error;
+  return data;
+}
+
+export async function findStaffByLineUserId(lineUserId) {
+  if (!lineUserId) return null;
+  const { data, error } = await supabase
+    .from('hlf_staff')
+    .select('*')
+    .eq('line_user_id', lineUserId)
+    .eq('is_active', true)
+    .maybeSingle();
+  if (error) return null;
+  return data;
+}

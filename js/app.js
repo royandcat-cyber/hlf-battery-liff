@@ -1,0 +1,2336 @@
+// 合力發電池 LINE LIFF 進銷存系統 - 主程式
+import { DEFAULT_CONFIG } from './config.js';
+import {
+  fetchAllData,
+  upsertBattery,
+  archiveBattery,
+  updateBatteryFields,
+  insertLog,
+  insertWarranty,
+  upsertSupplier,
+  archiveSupplier,
+  insertRecycleSettlement,
+  saveSetting,
+  upsertStaff,
+  findStaffByLineUserId,
+} from './supabaseClient.js';
+import {
+  liffState,
+  initLiff,
+  triggerLineLogin,
+  closeLiffWindow,
+  scanBarcodeWithLiff,
+  shareWarrantyCard,
+} from './liffService.js';
+import { triggerN8nEvent } from './n8nService.js';
+import {
+  exportInventoryCsv,
+  exportSalesProfitCsv,
+  exportWarrantiesCsv,
+} from './exportService.js';
+
+// ==================== 狀態管理 ====================
+const state = {
+  loading: true,
+  syncing: false,
+  currentTab: 'dashboard',
+  logsSubTab: 'logs', // 'logs' | 'warranties' | 'recycle_reports'
+  settingsSubTab: 'role', // 'role' | 'suppliers' | 'integrations'
+  searchQuery: '',
+  warrantySearch: '',
+  categoryFilter: '全部',
+  logFilter: '全部',
+  // 當前登入者
+  currentUser: {
+    lineUserId: 'DEMO_MANAGER',
+    displayName: '陳店長',
+    role: 'manager', // 'manager' | 'technician'
+    title: '門市店長',
+    pictureUrl: '',
+  },
+  // 資料庫內容
+  batteries: [],
+  suppliers: [],
+  logs: [],
+  warranties: [],
+  settlements: [],
+  staff: [],
+  recyclePending: { car_std: 0, car_lg: 0, moto: 0, total: 0 },
+  storeConfig: {
+    storeName: DEFAULT_CONFIG.storeName,
+    liffId: DEFAULT_CONFIG.defaultLiffId,
+    n8nWebhookUrl: DEFAULT_CONFIG.defaultN8nWebhookUrl,
+    lineNotifyTargetId: '',
+  },
+  // 銷貨表單
+  salesForm: {
+    batteryId: '',
+    qty: 1,
+    customer: '',
+    phone: '',
+    warrantyMonths: 12,
+    hasRecycle: true,
+    recycleType: 'car_std',
+  },
+  // 進貨表單
+  purchaseForm: {
+    supplierId: '',
+    batteryId: '',
+    qty: 10,
+    unitCost: 0,
+    batch: getCurrentWeekBatch(),
+  },
+  // 清運結算表單
+  settlementForm: {
+    vendorName: '永盛環保資源回收',
+    qtyCarStd: 0,
+    qtyCarLg: 0,
+    qtyMoto: 0,
+    revenueAmount: 0,
+    note: '',
+  },
+  // 目前開啟中的保固卡
+  activeWarranty: null,
+  activeStocktakeId: null,
+};
+
+// ==================== 工具函式 ====================
+function isManager() {
+  return state.currentUser.role === 'manager';
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatCurrency(num) {
+  return '$' + Number(num || 0).toLocaleString('zh-TW');
+}
+
+function getCurrentWeekBatch() {
+  const now = new Date();
+  const yy = String(now.getFullYear()).slice(-2);
+  const start = new Date(now.getFullYear(), 0, 1);
+  const week = Math.ceil(((now - start) / 86400000 + start.getDay() + 1) / 7);
+  return `${yy}W${String(week).padStart(2, '0')}`;
+}
+
+function formatRelativeTime(isoStr) {
+  if (!isoStr) return '';
+  const d = new Date(isoStr);
+  const now = new Date();
+  const isToday =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  const isYesterday =
+    d.getFullYear() === yesterday.getFullYear() &&
+    d.getMonth() === yesterday.getMonth() &&
+    d.getDate() === yesterday.getDate();
+
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  if (isToday) return `今天 ${hh}:${mm}`;
+  if (isYesterday) return `昨天 ${hh}:${mm}`;
+  return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+}
+
+function formatDateYMD(date) {
+  const d = new Date(date);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function getTodayStats() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = now.getMonth();
+  const day = now.getDate();
+  let salesAmount = 0;
+  let salesProfit = 0;
+  let salesCount = 0;
+
+  state.logs.forEach((l) => {
+    if (l.log_type !== 'sales') return;
+    const d = new Date(l.created_at);
+    if (d.getFullYear() === y && d.getMonth() === m && d.getDate() === day) {
+      salesAmount += Number(l.amount || 0);
+      salesProfit += Number(l.profit || 0);
+      salesCount += Math.abs(Number(l.qty_change || 0));
+    }
+  });
+  return { salesAmount, salesProfit, salesCount };
+}
+
+function showToast(message, type = 'success') {
+  const container = document.getElementById('toast-container');
+  if (!container) return;
+  const toast = document.createElement('div');
+  const styles = {
+    success: 'bg-slateDark text-white border-l-4 border-line',
+    warning: 'bg-slateDark text-white border-l-4 border-amber-500',
+    error: 'bg-red-600 text-white border-l-4 border-red-900',
+    info: 'bg-slate-700 text-white border-l-4 border-sky-400',
+  };
+  const icons = {
+    success: 'check-circle-2',
+    warning: 'alert-triangle',
+    error: 'x-circle',
+    info: 'info',
+  };
+  toast.className = `${styles[type] || styles.info} px-3.5 py-2.5 rounded-xl shadow-xl flex items-center gap-2.5 text-xs font-medium animate-fade-in pointer-events-auto`;
+  toast.innerHTML = `<i data-lucide="${icons[type] || 'info'}" class="w-4 h-4 shrink-0"></i><span>${escapeHtml(message)}</span>`;
+  container.appendChild(toast);
+  window.lucide?.createIcons();
+
+  setTimeout(() => {
+    toast.style.opacity = '0';
+    toast.style.transition = 'opacity 0.3s ease';
+    setTimeout(() => toast.remove(), 300);
+  }, 2800);
+}
+
+// ==================== 資料載入與初始化 ====================
+async function loadData(silent = false) {
+  if (!silent) {
+    state.loading = true;
+    renderCurrentTab();
+  } else {
+    state.syncing = true;
+    updateHeaderUI();
+  }
+
+  try {
+    const data = await fetchAllData();
+    state.batteries = data.batteries;
+    state.suppliers = data.suppliers;
+    state.logs = data.logs;
+    state.warranties = data.warranties;
+    state.settlements = data.settlements;
+    state.staff = data.staff;
+    state.recyclePending = data.recyclePending;
+    state.storeConfig = data.storeConfig;
+
+    // 預設表單選中項目
+    if (!state.salesForm.batteryId && state.batteries.length > 0) {
+      state.salesForm.batteryId = state.batteries[0].id;
+    }
+    if (!state.purchaseForm.supplierId && state.suppliers.length > 0) {
+      state.purchaseForm.supplierId = state.suppliers[0].id;
+    }
+    if (!state.purchaseForm.batteryId && state.batteries.length > 0) {
+      const firstLow = state.batteries.find((b) => b.stock <= b.safety_stock) || state.batteries[0];
+      state.purchaseForm.batteryId = firstLow.id;
+      state.purchaseForm.unitCost = firstLow.cost;
+    }
+
+    // 預設清運表單數量同步
+    state.settlementForm.qtyCarStd = state.recyclePending.car_std || 0;
+    state.settlementForm.qtyCarLg = state.recyclePending.car_lg || 0;
+    state.settlementForm.qtyMoto = state.recyclePending.moto || 0;
+
+    state.loading = false;
+    state.syncing = false;
+    updateHeaderUI();
+    renderCurrentTab();
+  } catch (err) {
+    console.error('[Supabase] loadData error:', err);
+    state.loading = false;
+    state.syncing = false;
+    showToast(`資料庫連線失敗：${err.message}`, 'error');
+    renderCurrentTab();
+  }
+}
+
+async function bootstrap() {
+  updateNavUI();
+  await loadData(false);
+
+  // 初始化 LINE LIFF（讀取 Supabase 中儲存的 LIFF ID 或預設值）
+  const liffId = state.storeConfig.liffId || DEFAULT_CONFIG.defaultLiffId;
+  await initLiff(liffId);
+
+  if (liffState.mode === 'liff_live' && liffState.profile) {
+    const matched = await findStaffByLineUserId(liffState.profile.userId);
+    if (matched) {
+      state.currentUser = {
+        lineUserId: matched.line_user_id,
+        displayName: matched.display_name,
+        role: matched.role,
+        title: matched.title,
+        pictureUrl: liffState.profile.pictureUrl || '',
+      };
+    } else {
+      // 尚未登錄於員工白名單者預設以技師權限進入（隱藏進貨成本）
+      state.currentUser = {
+        lineUserId: liffState.profile.userId,
+        displayName: liffState.profile.displayName,
+        role: 'technician',
+        title: 'LINE 技師（未綁定店長權限）',
+        pictureUrl: liffState.profile.pictureUrl || '',
+      };
+    }
+    showToast(`歡迎回來，${state.currentUser.displayName}`, 'info');
+  }
+
+  updateHeaderUI();
+  renderCurrentTab();
+}
+
+// ==================== 頂部列與導覽列 ====================
+function updateHeaderUI() {
+  const userEl = document.getElementById('header-user-info');
+  const modeBadge = document.getElementById('header-mode-badge');
+  const syncDot = document.getElementById('header-sync-dot');
+
+  if (userEl) {
+    const roleLabel = isManager() ? '店長權限' : '技師權限';
+    const roleColor = isManager() ? 'text-amber-300' : 'text-line';
+    userEl.innerHTML = `
+      <span class="w-1.5 h-1.5 rounded-full ${state.syncing ? 'bg-amber-400 animate-pulse' : 'bg-line'} inline-block"></span>
+      <span>${escapeHtml(state.currentUser.displayName)}</span>
+      <span class="text-slate-500">·</span>
+      <span class="${roleColor} font-semibold">${roleLabel}</span>
+    `;
+  }
+
+  if (modeBadge) {
+    modeBadge.textContent = liffState.mode === 'liff_live' ? 'LIFF LIVE' : 'LIFF DEMO';
+    modeBadge.className =
+      liffState.mode === 'liff_live'
+        ? 'text-[10px] font-bold bg-line/20 text-line px-1.5 py-0.5 rounded'
+        : 'text-[10px] font-bold bg-sky-500/20 text-sky-300 px-1.5 py-0.5 rounded';
+  }
+
+  if (syncDot) {
+    syncDot.setAttribute(
+      'class',
+      state.syncing ? 'w-3.5 h-3.5 animate-spin text-line' : 'w-3.5 h-3.5 text-slate-300'
+    );
+  }
+}
+
+function switchTab(tabName) {
+  state.currentTab = tabName;
+  updateNavUI();
+  renderCurrentTab();
+  const main = document.getElementById('main-content');
+  if (main) main.scrollTop = 0;
+}
+
+function updateNavUI() {
+  const tabs = ['dashboard', 'inventory', 'sales', 'purchase', 'logs'];
+  tabs.forEach((t) => {
+    const btn = document.getElementById(`nav-${t}`);
+    if (!btn) return;
+    if (t === 'sales') {
+      btn.className = `nav-btn flex flex-col items-center justify-center w-16 py-1.5 rounded-xl transition relative ${
+        state.currentTab === 'sales' ? 'text-line' : 'text-slate-500'
+      }`;
+    } else {
+      btn.className = `nav-btn flex flex-col items-center justify-center w-16 py-1.5 rounded-xl transition ${
+        state.currentTab === t ? 'text-line bg-line/10 font-bold' : 'text-slate-400 hover:text-slate-600'
+      }`;
+    }
+  });
+}
+
+function renderCurrentTab() {
+  const main = document.getElementById('main-content');
+  if (!main) return;
+
+  if (state.loading) {
+    main.innerHTML = `
+      <div class="flex flex-col items-center justify-center py-20 text-slate-400 gap-3">
+        <div class="w-10 h-10 rounded-2xl bg-line/10 text-line flex items-center justify-center animate-pulse">
+          <i data-lucide="battery-charging" class="w-6 h-6"></i>
+        </div>
+        <p class="text-xs font-medium">正在連線 Supabase 同步合力發庫存資料...</p>
+      </div>
+    `;
+    window.lucide?.createIcons();
+    return;
+  }
+
+  switch (state.currentTab) {
+    case 'dashboard':
+      main.innerHTML = renderDashboard();
+      break;
+    case 'inventory':
+      main.innerHTML = renderInventory();
+      break;
+    case 'sales':
+      main.innerHTML = renderSales();
+      break;
+    case 'purchase':
+      main.innerHTML = renderPurchase();
+      break;
+    case 'logs':
+      main.innerHTML = renderLogsHub();
+      break;
+  }
+  window.lucide?.createIcons();
+}
+
+// ==================== 1. 總覽 (Dashboard) ====================
+function renderDashboard() {
+  const lowStockItems = state.batteries.filter((b) => b.stock <= b.safety_stock);
+  const ageAlertItems = state.batteries.filter((b) => b.age_days > 90 && b.needs_charge);
+  const today = getTodayStats();
+  const totalStockUnits = state.batteries.reduce((sum, b) => sum + Number(b.stock || 0), 0);
+
+  return `
+    <!-- 雲端同步與權限狀態提示條 -->
+    <div class="flex items-center justify-between bg-white px-3.5 py-2.5 rounded-2xl border border-slate-200/80 shadow-xs mb-4 text-[11px]">
+      <div class="flex items-center gap-2 text-slate-600">
+        <span class="inline-flex items-center gap-1 text-line font-bold">
+          <i data-lucide="cloud-check" class="w-3.5 h-3.5"></i> Supabase 即時同步
+        </span>
+        <span class="text-slate-300">|</span>
+        <span>在架總計 <strong class="text-slateDark">${totalStockUnits}</strong> 顆</span>
+      </div>
+      <button onclick="openSettingsSheet('role')" class="text-slate-500 hover:text-slateDark font-semibold flex items-center gap-1">
+        <i data-lucide="shield-check" class="w-3.5 h-3.5 ${isManager() ? 'text-amber-500' : 'text-line'}"></i>
+        ${isManager() ? '店長' : '技師'}
+      </button>
+    </div>
+
+    <!-- KPI 戰情卡片 (2x2) -->
+    <div class="grid grid-cols-2 gap-3 mb-5">
+      <div class="bg-white p-3.5 rounded-2xl border border-slate-200/80 shadow-sm">
+        <div class="flex items-center justify-between mb-1.5">
+          <span class="text-[11px] font-medium text-slate-500">今日銷貨金額</span>
+          <div class="w-7 h-7 rounded-lg bg-line/10 text-line flex items-center justify-center">
+            <i data-lucide="dollar-sign" class="w-4 h-4"></i>
+          </div>
+        </div>
+        <div class="text-xl font-bold text-slateDark tracking-tight">${formatCurrency(today.salesAmount)}</div>
+        <div class="text-[10px] text-line font-medium mt-1 flex items-center gap-1">
+          <i data-lucide="trending-up" class="w-3 h-3"></i>
+          ${isManager() ? `今日毛利 ${formatCurrency(today.salesProfit)}` : `今日已出貨 ${today.salesCount} 顆`}
+        </div>
+      </div>
+
+      <div onclick="filterLowStockAndGo()" class="bg-white p-3.5 rounded-2xl border ${lowStockItems.length > 0 ? 'border-red-200 bg-red-50/30' : 'border-slate-200/80'} shadow-sm cursor-pointer active:scale-[0.98] transition">
+        <div class="flex items-center justify-between mb-1.5">
+          <span class="text-[11px] font-medium text-slate-500">低於安全水位</span>
+          <div class="w-7 h-7 rounded-lg bg-red-100 text-red-600 flex items-center justify-center">
+            <i data-lucide="alert-octagon" class="w-4 h-4"></i>
+          </div>
+        </div>
+        <div class="text-xl font-bold ${lowStockItems.length > 0 ? 'text-red-600' : 'text-slateDark'}">${lowStockItems.length} <span class="text-xs font-normal text-slate-500">項</span></div>
+        <div class="text-[10px] text-red-500 font-medium mt-1">點擊查看低庫存清單 →</div>
+      </div>
+
+      <div onclick="scrollToRecharge()" class="bg-white p-3.5 rounded-2xl border ${ageAlertItems.length > 0 ? 'border-amber-200 bg-amber-50/30' : 'border-slate-200/80'} shadow-sm cursor-pointer active:scale-[0.98] transition">
+        <div class="flex items-center justify-between mb-1.5">
+          <span class="text-[11px] font-medium text-slate-500">庫齡預警 (&gt;90天)</span>
+          <div class="w-7 h-7 rounded-lg bg-amber-100 text-amber-600 flex items-center justify-center">
+            <i data-lucide="zap" class="w-4 h-4"></i>
+          </div>
+        </div>
+        <div class="text-xl font-bold ${ageAlertItems.length > 0 ? 'text-amber-600' : 'text-slateDark'}">${ageAlertItems.length} <span class="text-xs font-normal text-slate-500">批需補電</span></div>
+        <div class="text-[10px] text-amber-600 font-medium mt-1">防止鉛酸電池硫化</div>
+      </div>
+
+      <div onclick="goToRecycleSettlement()" class="bg-white p-3.5 rounded-2xl border border-slate-200/80 shadow-sm cursor-pointer active:scale-[0.98] transition">
+        <div class="flex items-center justify-between mb-1.5">
+          <span class="text-[11px] font-medium text-slate-500">舊電池回收暫存</span>
+          <div class="w-7 h-7 rounded-lg bg-slate-100 text-slate-700 flex items-center justify-center">
+            <i data-lucide="recycle" class="w-4 h-4"></i>
+          </div>
+        </div>
+        <div class="text-xl font-bold text-slateDark">${state.recyclePending.total || 0} <span class="text-xs font-normal text-slate-500">顆</span></div>
+        <div class="text-[10px] text-slate-500 font-medium mt-1">點擊前往環保清運結算 →</div>
+      </div>
+    </div>
+
+    <!-- 常用快捷作業 -->
+    <div class="mb-6">
+      <h2 class="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2.5 px-0.5">常用快捷作業</h2>
+      <div class="grid grid-cols-3 gap-2.5">
+        <button onclick="quickScanSales()" class="bg-line hover:bg-lineDark text-white p-3 rounded-2xl shadow-md shadow-line/20 flex flex-col items-center justify-center gap-1.5 active:scale-95 transition">
+          <i data-lucide="scan-barcode" class="w-5 h-5"></i>
+          <span class="text-xs font-bold">掃碼銷貨</span>
+        </button>
+        <button onclick="switchTab('purchase')" class="bg-slateDark hover:bg-slate-800 text-white p-3 rounded-2xl shadow-md flex flex-col items-center justify-center gap-1.5 active:scale-95 transition">
+          <i data-lucide="truck" class="w-5 h-5"></i>
+          <span class="text-xs font-bold">進貨入庫</span>
+        </button>
+        <button onclick="goToWarrantyLookup()" class="bg-white hover:bg-slate-50 text-slateDark border border-slate-200 p-3 rounded-2xl shadow-sm flex flex-col items-center justify-center gap-1.5 active:scale-95 transition">
+          <i data-lucide="shield-check" class="w-5 h-5 text-line"></i>
+          <span class="text-xs font-bold">保固查詢</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- 低庫存叫貨警示 -->
+    <div class="mb-6">
+      <div class="flex items-center justify-between mb-2.5 px-0.5">
+        <h2 class="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+          <span class="w-2 h-2 rounded-full bg-red-500"></span>
+          低於安全水位預警 (${lowStockItems.length})
+        </h2>
+        <span class="text-[11px] text-slate-400">建議立即補貨</span>
+      </div>
+      ${
+        lowStockItems.length === 0
+          ? `<div class="bg-white rounded-2xl p-4 border border-slate-200 text-center text-xs text-slate-400">
+              <i data-lucide="check-circle" class="w-5 h-5 text-line mx-auto mb-1"></i>
+              目前所有品項庫存皆高於安全水位
+            </div>`
+          : `<div class="space-y-2.5">
+              ${lowStockItems
+                .map(
+                  (item) => `
+                <div class="bg-white p-3.5 rounded-2xl border border-red-100 shadow-sm flex items-center justify-between gap-3">
+                  <div>
+                    <div class="flex items-center gap-1.5">
+                      <span class="font-bold text-sm text-slateDark">${escapeHtml(item.model)}</span>
+                      <span class="text-[10px] px-1.5 py-0.5 bg-slate-100 text-slate-600 rounded font-medium">${escapeHtml(item.brand)}</span>
+                    </div>
+                    <div class="text-xs text-red-600 font-semibold mt-1">
+                      現有 ${item.stock} 顆 <span class="text-slate-400 font-normal">/ 安全水位 ${item.safety_stock} 顆</span>
+                    </div>
+                  </div>
+                  <button onclick="quickRestock('${item.id}')" class="shrink-0 bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 px-3 py-1.5 rounded-xl text-xs font-bold active:scale-95 transition flex items-center gap-1">
+                    <i data-lucide="plus-circle" class="w-3.5 h-3.5"></i> 一鍵叫貨
+                  </button>
+                </div>`
+                )
+                .join('')}
+            </div>`
+      }
+    </div>
+
+    <!-- 庫齡超過 90 天補電清單 -->
+    <div id="recharge-section" class="mb-4">
+      <div class="flex items-center justify-between mb-2.5 px-0.5">
+        <h2 class="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+          <span class="w-2 h-2 rounded-full bg-amber-500"></span>
+          庫齡 &gt;90 天需檢測電壓 / 補電 (${ageAlertItems.length})
+        </h2>
+      </div>
+      ${
+        ageAlertItems.length === 0
+          ? `<div class="bg-white rounded-2xl p-4 border border-slate-200 text-center text-xs text-slate-400">
+              <i data-lucide="battery-full" class="w-5 h-5 text-line mx-auto mb-1"></i>
+              太棒了！目前無待補電的長庫齡電池
+            </div>`
+          : `<div class="space-y-2.5">
+              ${ageAlertItems
+                .map(
+                  (item) => `
+                <div class="bg-white p-3.5 rounded-2xl border border-amber-200/80 shadow-sm flex items-center justify-between gap-3">
+                  <div>
+                    <div class="flex items-center gap-1.5">
+                      <span class="font-bold text-sm text-slateDark">${escapeHtml(item.model)}</span>
+                      <span class="text-[10px] px-1.5 py-0.5 bg-amber-100 text-amber-800 rounded font-semibold">庫齡 ${item.age_days} 天</span>
+                    </div>
+                    <div class="text-[11px] text-slate-500 mt-1">
+                      ${escapeHtml(item.brand)} · 批號 <span class="font-mono font-semibold text-slate-700">${escapeHtml(item.batch)}</span> (庫存 ${item.stock})
+                    </div>
+                  </div>
+                  <button onclick="completeRecharge('${item.id}')" class="shrink-0 bg-amber-500 hover:bg-amber-600 text-white px-3 py-1.5 rounded-xl text-xs font-bold shadow-sm active:scale-95 transition flex items-center gap-1">
+                    <i data-lucide="zap" class="w-3.5 h-3.5"></i> 完成補電
+                  </button>
+                </div>`
+                )
+                .join('')}
+            </div>`
+      }
+    </div>
+  `;
+}
+
+// ==================== 2. 庫存 (Inventory + CRUD + 盤點) ====================
+function renderInventory() {
+  const categories = ['全部', ...DEFAULT_CONFIG.categories, '低庫存警示'];
+  const q = state.searchQuery.trim().toLowerCase();
+  const filtered = state.batteries.filter((b) => {
+    const matchSearch =
+      !q ||
+      b.model.toLowerCase().includes(q) ||
+      b.brand.toLowerCase().includes(q) ||
+      (b.sku_code || '').toLowerCase().includes(q) ||
+      (b.barcode || '').toLowerCase().includes(q);
+    if (!matchSearch) return false;
+    if (state.categoryFilter === '全部') return true;
+    if (state.categoryFilter === '低庫存警示') return b.stock <= b.safety_stock;
+    return b.category === state.categoryFilter;
+  });
+
+  return `
+    <!-- 搜尋列 + 新增按鈕 -->
+    <div class="flex gap-2 mb-3">
+      <div class="relative flex-1">
+        <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2"></i>
+        <input id="inventory-search-input" type="text"
+          value="${escapeHtml(state.searchQuery)}"
+          oninput="handleSearch(this.value)"
+          placeholder="搜尋型號、品牌或條碼..."
+          class="w-full bg-white pl-10 pr-3 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-line focus:ring-2 focus:ring-line/20 transition">
+      </div>
+      <button onclick="openBatteryFormSheet(null)" class="shrink-0 bg-slateDark hover:bg-slate-800 text-white px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm active:scale-95 transition">
+        <i data-lucide="plus" class="w-4 h-4 text-line"></i> 新增品項
+      </button>
+    </div>
+
+    <!-- 分類篩選標籤 -->
+    <div class="flex gap-2 overflow-x-auto no-scrollbar pb-3 mb-2">
+      ${categories
+        .map(
+          (cat) => `
+        <button onclick="setCategoryFilter('${escapeHtml(cat)}')"
+          class="shrink-0 px-3 py-1.5 rounded-full text-xs font-semibold transition ${
+            state.categoryFilter === cat
+              ? 'bg-slateDark text-white shadow-sm'
+              : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
+          }">
+          ${cat === '低庫存警示' ? '⚠️ ' + cat : escapeHtml(cat)}
+        </button>`
+        )
+        .join('')}
+    </div>
+
+    <!-- 電池品項列表 -->
+    <div class="space-y-3">
+      ${
+        filtered.length === 0
+          ? `<div class="bg-white rounded-2xl p-8 text-center text-slate-400 text-sm border border-slate-200">
+              找不到符合條件的電池品項
+            </div>`
+          : filtered
+              .map((b) => {
+                const isLow = b.stock <= b.safety_stock;
+                const pct = Math.min(100, Math.round((b.stock / Math.max(1, b.safety_stock * 2)) * 100));
+                const margin = b.price > 0 ? Math.round(((b.price - b.cost) / b.price) * 100) : 0;
+                return `
+                  <div class="bg-white p-4 rounded-2xl border ${isLow ? 'border-red-200' : 'border-slate-200/80'} shadow-sm">
+                    <div class="flex items-start justify-between gap-2 mb-2">
+                      <div onclick="openStocktakeSheet('${b.id}')" class="cursor-pointer flex-1">
+                        <div class="flex items-center gap-2 flex-wrap">
+                          <span class="text-base font-bold text-slateDark">${escapeHtml(b.model)}</span>
+                          <span class="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-slate-100 text-slate-600">${escapeHtml(b.brand)}</span>
+                        </div>
+                        <div class="flex items-center gap-1.5 flex-wrap mt-1 text-[11px] text-slate-400">
+                          <span>${escapeHtml(b.category)}</span>
+                          <span>·</span>
+                          <span>批號 ${escapeHtml(b.batch || '-')}</span>
+                          ${
+                            b.age_days > 90 && b.needs_charge
+                              ? `<span class="text-amber-600 font-bold bg-amber-50 px-1.5 py-0.5 rounded">庫齡 ${b.age_days}天 需補電</span>`
+                              : `<span>庫齡 ${b.age_days}天</span>`
+                          }
+                        </div>
+                      </div>
+                      <div class="text-right shrink-0 flex flex-col items-end">
+                        <div class="text-sm font-bold text-line">${formatCurrency(b.price)}</div>
+                        ${
+                          isManager()
+                            ? `<div class="text-[10px] text-slate-400">成本 ${formatCurrency(b.cost)} · 毛利 ${margin}%</div>`
+                            : `<div class="text-[10px] text-slate-400">建議售價</div>`
+                        }
+                      </div>
+                    </div>
+
+                    <!-- 庫存進度條 & 操作 -->
+                    <div class="mt-3 pt-2.5 border-t border-slate-100">
+                      <div class="flex items-center justify-between text-xs mb-1.5">
+                        <span onclick="openStocktakeSheet('${b.id}')" class="cursor-pointer font-medium ${isLow ? 'text-red-600' : 'text-slate-600'}">
+                          現有庫存：<strong class="text-sm">${b.stock}</strong> 顆
+                          ${isLow ? '<span class="ml-1 text-[10px] bg-red-100 text-red-600 px-1.5 py-0.5 rounded font-bold">低水位</span>' : ''}
+                        </span>
+                        <div class="flex items-center gap-2">
+                          <button onclick="openStocktakeSheet('${b.id}')" class="text-[11px] text-lineDark font-bold hover:underline">快速盤點</button>
+                          <span class="text-slate-200">|</span>
+                          <button onclick="openBatteryFormSheet('${b.id}')" class="text-[11px] text-slate-500 hover:text-slateDark font-semibold">編輯</button>
+                        </div>
+                      </div>
+                      <div onclick="openStocktakeSheet('${b.id}')" class="cursor-pointer w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                        <div class="h-full rounded-full transition-all duration-300 ${isLow ? 'bg-red-500' : 'bg-line'}" style="width: ${pct}%"></div>
+                      </div>
+                      <div class="flex justify-between text-[10px] text-slate-400 mt-1">
+                        <span>SKU: ${escapeHtml(b.sku_code)}${b.barcode ? ' · 條碼 ' + escapeHtml(b.barcode) : ''}</span>
+                        <span>安全水位 ${b.safety_stock} 顆</span>
+                      </div>
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')
+      }
+    </div>
+  `;
+}
+
+// ==================== 3. 銷貨 (Sales + Recycle + E-Warranty) ====================
+function renderSales() {
+  const selectedBat = state.batteries.find((b) => b.id === state.salesForm.batteryId) || state.batteries[0];
+  if (!selectedBat) {
+    return `<div class="bg-white p-6 rounded-2xl text-center text-sm text-slate-400">尚無電池品項，請先至庫存頁新增。</div>`;
+  }
+
+  const subtotal = selectedBat.price * state.salesForm.qty;
+  const discount = state.salesForm.hasRecycle
+    ? DEFAULT_CONFIG.recycleOptions[state.salesForm.recycleType].discount
+    : 0;
+  const finalTotal = Math.max(0, subtotal - discount);
+  const estProfit = finalTotal - selectedBat.cost * state.salesForm.qty;
+
+  return `
+    <!-- LINE 條碼掃描按鈕 -->
+    <button onclick="triggerBarcodeScan()" class="w-full mb-4 bg-slateDark hover:bg-slate-800 text-white p-4 rounded-2xl shadow-md flex items-center justify-between active:scale-[0.98] transition">
+      <div class="flex items-center gap-3">
+        <div class="w-10 h-10 rounded-xl bg-line/20 text-line flex items-center justify-center">
+          <i data-lucide="scan-line" class="w-6 h-6"></i>
+        </div>
+        <div class="text-left">
+          <div class="text-sm font-bold flex items-center gap-1.5">
+            開啟 LINE 相機掃描電池條碼
+            <span class="text-[10px] font-medium px-1.5 py-0.5 rounded bg-white/10 text-line">${liffState.isInClient ? '實機 scanCodeV2' : '模擬掃碼'}</span>
+          </div>
+          <div class="text-[11px] text-slate-300">自動比對條碼 / SKU 並帶入型號與建議售價</div>
+        </div>
+      </div>
+      <i data-lucide="chevron-right" class="w-5 h-5 text-slate-400"></i>
+    </button>
+
+    <!-- 銷貨表單卡片 -->
+    <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+      <div>
+        <label class="block text-xs font-bold text-slate-600 mb-1.5">選擇出貨電池型號</label>
+        <select onchange="updateSalesField('batteryId', this.value)" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-sm font-semibold text-slateDark focus:outline-none focus:border-line">
+          ${state.batteries
+            .map(
+              (b) => `
+            <option value="${b.id}" ${b.id === selectedBat.id ? 'selected' : ''}>
+              ${escapeHtml(b.model)} (${escapeHtml(b.brand)}) - 庫存:${b.stock} · ${formatCurrency(b.price)}
+            </option>`
+            )
+            .join('')}
+        </select>
+      </div>
+
+      <div class="grid grid-cols-2 gap-3">
+        <div>
+          <label class="block text-xs font-bold text-slate-600 mb-1.5">出貨數量</label>
+          <div class="flex items-center border border-slate-200 rounded-xl bg-slate-50 overflow-hidden">
+            <button onclick="updateSalesField('qty', Math.max(1, state.salesForm.qty - 1))" class="px-3.5 py-2.5 text-slate-600 hover:bg-slate-200 font-bold">-</button>
+            <input type="number" readonly value="${state.salesForm.qty}" class="w-full text-center bg-transparent text-sm font-bold text-slateDark focus:outline-none">
+            <button onclick="updateSalesField('qty', Math.min(${Math.max(1, selectedBat.stock)}, state.salesForm.qty + 1))" class="px-3.5 py-2.5 text-slate-600 hover:bg-slate-200 font-bold">+</button>
+          </div>
+        </div>
+        <div>
+          <label class="block text-xs font-bold text-slate-600 mb-1.5">電子保固期限</label>
+          <select onchange="updateSalesField('warrantyMonths', Number(this.value))" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-sm font-semibold text-slateDark focus:outline-none focus:border-line">
+            <option value="12" ${state.salesForm.warrantyMonths === 12 ? 'selected' : ''}>12 個月 (標準)</option>
+            <option value="18" ${state.salesForm.warrantyMonths === 18 ? 'selected' : ''}>18 個月 (高階)</option>
+            <option value="24" ${state.salesForm.warrantyMonths === 24 ? 'selected' : ''}>24 個月 (AGM/旗艦)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-2 gap-3">
+        <div>
+          <label class="block text-xs font-bold text-slate-600 mb-1.5">車牌 / 客戶名稱</label>
+          <input type="text" value="${escapeHtml(state.salesForm.customer)}" oninput="state.salesForm.customer = this.value" placeholder="如：ABC-1234" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:border-line">
+        </div>
+        <div>
+          <label class="block text-xs font-bold text-slate-600 mb-1.5">聯絡電話 (選填)</label>
+          <input type="tel" value="${escapeHtml(state.salesForm.phone)}" oninput="state.salesForm.phone = this.value" placeholder="09xx-xxx-xxx" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:border-line">
+        </div>
+      </div>
+
+      <!-- 舊電池回收折抵開關 -->
+      <div class="p-3.5 rounded-xl border ${state.salesForm.hasRecycle ? 'bg-line/5 border-line/40' : 'bg-slate-50 border-slate-200'} transition">
+        <div class="flex items-center justify-between">
+          <div class="flex items-center gap-2">
+            <i data-lucide="recycle" class="w-4 h-4 ${state.salesForm.hasRecycle ? 'text-line' : 'text-slate-400'}"></i>
+            <span class="text-xs font-bold text-slateDark">舊電池回收折抵 (暫存自動 +1)</span>
+          </div>
+          <button type="button" onclick="updateSalesField('hasRecycle', !state.salesForm.hasRecycle)" class="w-11 h-6 rounded-full transition-colors p-0.5 ${state.salesForm.hasRecycle ? 'bg-line' : 'bg-slate-300'}" aria-label="切換舊電池回收">
+            <div class="w-5 h-5 rounded-full bg-white shadow transform transition-transform ${state.salesForm.hasRecycle ? 'translate-x-5' : 'translate-x-0'}"></div>
+          </button>
+        </div>
+
+        ${
+          state.salesForm.hasRecycle
+            ? `<div class="mt-3 pt-3 border-t border-line/20">
+                <label class="block text-[11px] font-medium text-slate-600 mb-1.5">回收舊品規格與折抵金額</label>
+                <div class="grid grid-cols-3 gap-1.5">
+                  ${Object.entries(DEFAULT_CONFIG.recycleOptions)
+                    .map(
+                      ([key, opt]) => `
+                    <button type="button" onclick="updateSalesField('recycleType', '${key}')" class="p-2 rounded-lg text-center border text-[11px] transition ${
+                        state.salesForm.recycleType === key
+                          ? 'bg-line text-white border-line font-bold'
+                          : 'bg-white text-slate-600 border-slate-200'
+                      }">
+                      <div class="truncate">${escapeHtml(opt.shortLabel)}</div>
+                      <div class="font-bold">-${formatCurrency(opt.discount)}</div>
+                    </button>`
+                    )
+                    .join('')}
+                </div>
+              </div>`
+            : ''
+        }
+      </div>
+
+      <!-- 結帳金額明細 -->
+      <div class="bg-slate-50 p-3.5 rounded-xl space-y-1.5 text-xs">
+        <div class="flex justify-between text-slate-500">
+          <span>電池小計 (${escapeHtml(selectedBat.model)} × ${state.salesForm.qty})</span>
+          <span>${formatCurrency(subtotal)}</span>
+        </div>
+        ${
+          state.salesForm.hasRecycle
+            ? `<div class="flex justify-between text-line font-medium">
+                <span>舊電池回收折抵</span>
+                <span>-${formatCurrency(discount)}</span>
+              </div>`
+            : ''
+        }
+        <div class="flex justify-between items-center pt-2 border-t border-slate-200 text-sm font-bold text-slateDark">
+          <span>應收總金額</span>
+          <span class="text-lg text-line">${formatCurrency(finalTotal)}</span>
+        </div>
+        ${
+          isManager()
+            ? `<div class="flex justify-between text-[11px] text-amber-700 pt-1">
+                <span>店長預估本筆毛利</span>
+                <span class="font-bold">${formatCurrency(estProfit)}</span>
+              </div>`
+            : ''
+        }
+      </div>
+
+      <button onclick="submitSale()" class="w-full py-3.5 bg-line hover:bg-lineDark text-white font-bold rounded-xl shadow-lg shadow-line/25 active:scale-[0.98] transition flex items-center justify-center gap-2 text-sm">
+        <i data-lucide="send" class="w-4 h-4"></i>
+        確認出貨並開立 LINE 電子保固卡
+      </button>
+    </div>
+  `;
+}
+
+// ==================== 4. 進貨 (Purchase) ====================
+function renderPurchase() {
+  const totalCost = state.purchaseForm.qty * state.purchaseForm.unitCost;
+
+  return `
+    <div class="flex items-center justify-between mb-3 px-0.5">
+      <div>
+        <h2 class="text-base font-bold text-slateDark">採購入庫作業</h2>
+        <p class="text-xs text-slate-500">入庫後即時同步 Supabase 庫存與製造批號</p>
+      </div>
+      <button onclick="openSettingsSheet('suppliers')" class="text-xs font-bold text-slate-600 bg-white border border-slate-200 px-3 py-1.5 rounded-xl hover:bg-slate-50 flex items-center gap-1">
+        <i data-lucide="building-2" class="w-3.5 h-3.5 text-line"></i> 供應商
+      </button>
+    </div>
+
+    <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+      <div>
+        <label class="block text-xs font-bold text-slate-600 mb-1.5">供應商 / 原廠代理</label>
+        <select onchange="state.purchaseForm.supplierId = this.value" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-sm font-semibold text-slateDark focus:outline-none focus:border-line">
+          ${state.suppliers
+            .map(
+              (s) =>
+                `<option value="${s.id}" ${s.id === state.purchaseForm.supplierId ? 'selected' : ''}>${escapeHtml(s.name)}</option>`
+            )
+            .join('')}
+        </select>
+      </div>
+
+      <div>
+        <label class="block text-xs font-bold text-slate-600 mb-1.5">入庫電池型號</label>
+        <select onchange="handlePurchaseBatteryChange(this.value)" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-sm font-semibold text-slateDark focus:outline-none focus:border-line">
+          ${state.batteries
+            .map(
+              (b) => `
+            <option value="${b.id}" ${b.id === state.purchaseForm.batteryId ? 'selected' : ''}>
+              ${escapeHtml(b.model)} (${escapeHtml(b.brand)}) · 現有 ${b.stock} 顆
+            </option>`
+            )
+            .join('')}
+        </select>
+      </div>
+
+      <div class="grid ${isManager() ? 'grid-cols-2' : 'grid-cols-1'} gap-3">
+        <div>
+          <label class="block text-xs font-bold text-slate-600 mb-1.5">入庫數量 (顆)</label>
+          <input type="number" min="1" value="${state.purchaseForm.qty}" oninput="updatePurchaseCalc('qty', this.value)" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-sm font-bold text-slateDark focus:outline-none focus:border-line">
+        </div>
+        ${
+          isManager()
+            ? `<div>
+                <label class="block text-xs font-bold text-slate-600 mb-1.5">進貨單價 ($)</label>
+                <input type="number" min="0" value="${state.purchaseForm.unitCost}" oninput="updatePurchaseCalc('unitCost', this.value)" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-sm font-bold text-slateDark focus:outline-none focus:border-line">
+              </div>`
+            : ''
+        }
+      </div>
+
+      <div>
+        <label class="block text-xs font-bold text-slate-600 mb-1.5">製造批號 / 週期 (例：${getCurrentWeekBatch()})</label>
+        <input type="text" value="${escapeHtml(state.purchaseForm.batch)}" oninput="state.purchaseForm.batch = this.value" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm font-mono font-bold text-slateDark focus:outline-none focus:border-line">
+        <p class="text-[11px] text-slate-400 mt-1">※ 新批號入庫將自動重置該品項庫齡與補電預警</p>
+      </div>
+
+      ${
+        isManager()
+          ? `<div class="bg-slate-50 p-3.5 rounded-xl flex items-center justify-between">
+              <span class="text-xs font-medium text-slate-500">本次採購總金額 (僅店長可見)</span>
+              <span id="purchase-total-display" class="text-lg font-bold text-slateDark">${formatCurrency(totalCost)}</span>
+            </div>`
+          : `<div class="bg-slate-50 p-3 rounded-xl text-[11px] text-slate-500 flex items-center gap-2">
+              <i data-lucide="lock" class="w-3.5 h-3.5 text-slate-400 shrink-0"></i>
+              進貨單價與採購成本已依「技師權限」自動隱藏，入庫將沿用系統標準成本。
+            </div>`
+      }
+
+      <button onclick="submitPurchase()" class="w-full py-3.5 bg-slateDark hover:bg-slate-800 text-white font-bold rounded-xl shadow-lg active:scale-[0.98] transition flex items-center justify-center gap-2 text-sm">
+        <i data-lucide="package-check" class="w-4 h-4 text-line"></i>
+        確認入庫並更新雲端庫存
+      </button>
+    </div>
+  `;
+}
+
+// ==================== 5. 紀錄 / 保固查詢 / 回收清運 & 報表 ====================
+function renderLogsHub() {
+  const subTabs = [
+    { key: 'logs', label: '異動紀錄', icon: 'history' },
+    { key: 'warranties', label: '保固查詢', icon: 'shield-check' },
+    { key: 'recycle_reports', label: '清運與報表', icon: 'file-spreadsheet' },
+  ];
+
+  return `
+    <!-- 子分頁切換 -->
+    <div class="grid grid-cols-3 gap-1.5 bg-slate-200/70 p-1 rounded-2xl mb-4">
+      ${subTabs
+        .map(
+          (st) => `
+        <button onclick="setLogsSubTab('${st.key}')" class="py-2 px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1 transition ${
+            state.logsSubTab === st.key ? 'bg-white text-slateDark shadow-sm' : 'text-slate-500 hover:text-slateDark'
+          }">
+          <i data-lucide="${st.icon}" class="w-3.5 h-3.5 ${state.logsSubTab === st.key ? 'text-line' : ''}"></i>
+          <span>${st.label}</span>
+        </button>`
+        )
+        .join('')}
+    </div>
+
+    ${state.logsSubTab === 'logs' ? renderLogsList() : ''}
+    ${state.logsSubTab === 'warranties' ? renderWarrantyLookup() : ''}
+    ${state.logsSubTab === 'recycle_reports' ? renderRecycleAndReports() : ''}
+  `;
+}
+
+function renderLogsList() {
+  const filters = [
+    { key: '全部', label: '全部' },
+    { key: 'sales', label: '銷貨' },
+    { key: 'purchase', label: '進貨' },
+    { key: 'adjust', label: '盤點/補電' },
+    { key: 'recycle', label: '舊品回收' },
+    { key: 'recycle_settlement', label: '清運結算' },
+  ];
+
+  const typeMeta = {
+    sales: { label: '銷貨', badge: 'bg-line/15 text-lineDark' },
+    purchase: { label: '進貨', badge: 'bg-sky-100 text-sky-700' },
+    adjust: { label: '盤點/補電', badge: 'bg-amber-100 text-amber-700' },
+    recycle: { label: '舊品回收', badge: 'bg-slate-200 text-slate-700' },
+    recycle_settlement: { label: '清運結算', badge: 'bg-emerald-100 text-emerald-700' },
+  };
+
+  const filteredLogs = state.logs.filter((l) => state.logFilter === '全部' || l.log_type === state.logFilter);
+
+  return `
+    <div class="flex gap-2 overflow-x-auto no-scrollbar pb-3 mb-2">
+      ${filters
+        .map(
+          (f) => `
+        <button onclick="setLogFilter('${f.key}')"
+          class="shrink-0 px-3 py-1.5 rounded-full text-xs font-semibold transition ${
+            state.logFilter === f.key ? 'bg-slateDark text-white shadow-sm' : 'bg-white text-slate-600 border border-slate-200'
+          }">
+          ${f.label}
+        </button>`
+        )
+        .join('')}
+    </div>
+
+    <div class="space-y-3">
+      ${
+        filteredLogs.length === 0
+          ? `<div class="bg-white rounded-2xl p-8 text-center text-xs text-slate-400 border border-slate-200">目前沒有相關異動紀錄</div>`
+          : filteredLogs
+              .map((log) => {
+                const meta = typeMeta[log.log_type] || typeMeta.adjust;
+                const isPos = log.qty_change > 0;
+                const hideAmount = !isManager() && log.log_type === 'purchase';
+                return `
+                  <div class="bg-white p-3.5 rounded-2xl border border-slate-200/80 shadow-sm">
+                    <div class="flex items-center justify-between mb-1.5">
+                      <div class="flex items-center gap-2">
+                        <span class="text-[10px] font-bold px-2 py-0.5 rounded-md ${meta.badge}">${meta.label}</span>
+                        <span class="text-[11px] text-slate-400">${formatRelativeTime(log.created_at)}</span>
+                      </div>
+                      <span class="text-xs font-bold ${isPos ? 'text-sky-600' : log.qty_change < 0 ? 'text-red-500' : 'text-slate-400'}">
+                        ${isPos ? '+' : ''}${log.qty_change} 顆
+                      </span>
+                    </div>
+                    <div class="flex items-center justify-between">
+                      <div class="font-bold text-sm text-slateDark">${escapeHtml(log.model)}</div>
+                      ${
+                        !hideAmount && log.amount !== 0
+                          ? `<div class="text-right">
+                              <div class="text-xs font-bold ${log.amount > 0 ? 'text-slateDark' : 'text-line'}">${
+                              log.amount > 0 ? formatCurrency(log.amount) : '-' + formatCurrency(Math.abs(log.amount))
+                            }</div>
+                              ${
+                                isManager() && log.log_type === 'sales'
+                                  ? `<div class="text-[10px] text-amber-600 font-semibold">毛利 ${formatCurrency(log.profit)}</div>`
+                                  : ''
+                              }
+                            </div>`
+                          : ''
+                      }
+                    </div>
+                    <div class="text-[11px] text-slate-500 mt-1.5 pt-1.5 border-t border-slate-100 flex justify-between gap-2">
+                      <span>${escapeHtml(log.note)}</span>
+                      <span class="text-slate-400 shrink-0">${escapeHtml(log.operator_name)}</span>
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')
+      }
+    </div>
+  `;
+}
+
+function renderWarrantyLookup() {
+  const q = state.warrantySearch.trim().toLowerCase();
+  const list = state.warranties.filter(
+    (w) =>
+      !q ||
+      (w.customer_name || '').toLowerCase().includes(q) ||
+      (w.warranty_no || '').toLowerCase().includes(q) ||
+      (w.phone || '').toLowerCase().includes(q) ||
+      (w.model || '').toLowerCase().includes(q)
+  );
+  const todayStr = formatDateYMD(new Date());
+
+  return `
+    <div class="relative mb-3">
+      <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2"></i>
+      <input id="warranty-search-input" type="text"
+        value="${escapeHtml(state.warrantySearch)}"
+        oninput="handleWarrantySearch(this.value)"
+        placeholder="輸入車牌、車主姓名、電話或保固單號..."
+        class="w-full bg-white pl-10 pr-4 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-line">
+    </div>
+
+    <div class="space-y-2.5">
+      ${
+        list.length === 0
+          ? `<div class="bg-white rounded-2xl p-8 text-center text-xs text-slate-400 border border-slate-200">查無符合條件的電子保固紀錄</div>`
+          : list
+              .map((w) => {
+                const isValid = w.expires_at >= todayStr;
+                return `
+                  <div onclick="openWarrantyById('${w.id}')" class="bg-white p-3.5 rounded-2xl border border-slate-200/80 shadow-sm cursor-pointer active:scale-[0.99] transition">
+                    <div class="flex items-center justify-between mb-1">
+                      <span class="text-[11px] font-mono font-bold text-slate-400">${escapeHtml(w.warranty_no)}</span>
+                      <span class="text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                        isValid ? 'bg-line/15 text-lineDark' : 'bg-slate-100 text-slate-500'
+                      }">${isValid ? '保固有效' : '已過保'}</span>
+                    </div>
+                    <div class="flex items-center justify-between">
+                      <div>
+                        <div class="text-sm font-bold text-slateDark">${escapeHtml(w.customer_name)}</div>
+                        <div class="text-xs text-slate-500 mt-0.5">${escapeHtml(w.brand)} ${escapeHtml(w.model)} · 批號 ${escapeHtml(w.batch || '-')}</div>
+                      </div>
+                      <div class="text-right">
+                        <div class="text-xs font-bold text-line">至 ${escapeHtml(w.expires_at)}</div>
+                        <div class="text-[10px] text-slate-400">${w.warranty_months} 個月保固</div>
+                      </div>
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')
+      }
+    </div>
+  `;
+}
+
+function renderRecycleAndReports() {
+  const rp = state.recyclePending;
+  const totalRevenue = state.settlements.reduce((s, r) => s + Number(r.revenue_amount || 0), 0);
+  const totalSalesAmount = state.logs
+    .filter((l) => l.log_type === 'sales')
+    .reduce((s, l) => s + Number(l.amount || 0), 0);
+  const totalSalesProfit = state.logs
+    .filter((l) => l.log_type === 'sales')
+    .reduce((s, l) => s + Number(l.profit || 0), 0);
+
+  return `
+    <!-- CSV 報表匯出區 -->
+    <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm mb-4">
+      <div class="flex items-center justify-between mb-3">
+        <h3 class="text-xs font-bold text-slateDark flex items-center gap-1.5">
+          <i data-lucide="download" class="w-4 h-4 text-line"></i> 報表匯出 (Excel CSV)
+        </h3>
+        ${
+          isManager()
+            ? `<span class="text-[10px] bg-amber-100 text-amber-800 px-2 py-0.5 rounded font-bold">含成本與毛利</span>`
+            : `<span class="text-[10px] bg-slate-100 text-slate-500 px-2 py-0.5 rounded font-semibold">技師版(不含成本)</span>`
+        }
+      </div>
+
+      ${
+        isManager()
+          ? `<div class="grid grid-cols-2 gap-2.5 mb-3">
+              <div class="bg-slate-50 p-2.5 rounded-xl border border-slate-100">
+                <div class="text-[10px] text-slate-400">累計銷貨營收</div>
+                <div class="text-sm font-bold text-slateDark">${formatCurrency(totalSalesAmount)}</div>
+              </div>
+              <div class="bg-amber-50/70 p-2.5 rounded-xl border border-amber-100">
+                <div class="text-[10px] text-amber-700">累計預估毛利</div>
+                <div class="text-sm font-bold text-amber-700">${formatCurrency(totalSalesProfit)}</div>
+              </div>
+            </div>`
+          : ''
+      }
+
+      <div class="grid grid-cols-3 gap-2">
+        <button onclick="handleExport('inventory')" class="py-2.5 px-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl text-[11px] font-bold text-slateDark flex flex-col items-center gap-1 active:scale-95 transition">
+          <i data-lucide="boxes" class="w-4 h-4 text-line"></i>
+          庫存盤點表
+        </button>
+        <button onclick="handleExport('sales')" class="py-2.5 px-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl text-[11px] font-bold text-slateDark flex flex-col items-center gap-1 active:scale-95 transition">
+          <i data-lucide="bar-chart-3" class="w-4 h-4 text-sky-600"></i>
+          ${isManager() ? '銷貨毛利表' : '銷貨明細表'}
+        </button>
+        <button onclick="handleExport('warranties')" class="py-2.5 px-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl text-[11px] font-bold text-slateDark flex flex-col items-center gap-1 active:scale-95 transition">
+          <i data-lucide="shield-check" class="w-4 h-4 text-amber-600"></i>
+          保固名冊
+        </button>
+      </div>
+    </div>
+
+    <!-- 舊電池回收清運結算 -->
+    <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm mb-4 space-y-3">
+      <div class="flex items-center justify-between">
+        <h3 class="text-xs font-bold text-slateDark flex items-center gap-1.5">
+          <i data-lucide="recycle" class="w-4 h-4 text-line"></i> 舊電池回收清運結算
+        </h3>
+        <span class="text-xs font-bold text-line">待清運 ${rp.total || 0} 顆</span>
+      </div>
+
+      <div class="grid grid-cols-3 gap-2 text-center">
+        <div class="bg-slate-50 p-2 rounded-xl border border-slate-100">
+          <div class="text-[10px] text-slate-400">一般汽車</div>
+          <div class="text-sm font-bold text-slateDark">${rp.car_std || 0} 顆</div>
+        </div>
+        <div class="bg-slate-50 p-2 rounded-xl border border-slate-100">
+          <div class="text-[10px] text-slate-400">歐規大型</div>
+          <div class="text-sm font-bold text-slateDark">${rp.car_lg || 0} 顆</div>
+        </div>
+        <div class="bg-slate-50 p-2 rounded-xl border border-slate-100">
+          <div class="text-[10px] text-slate-400">機車電池</div>
+          <div class="text-sm font-bold text-slateDark">${rp.moto || 0} 顆</div>
+        </div>
+      </div>
+
+      <div>
+        <label class="block text-[11px] font-bold text-slate-600 mb-1">環保回收廠商</label>
+        <input id="settle-vendor" type="text" value="${escapeHtml(state.settlementForm.vendorName)}" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold">
+      </div>
+
+      <div class="grid grid-cols-3 gap-2">
+        <div>
+          <label class="block text-[10px] font-bold text-slate-500 mb-1">一般汽車(顆)</label>
+          <input id="settle-car-std" type="number" min="0" value="${state.settlementForm.qtyCarStd}" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-2 text-xs font-bold text-center">
+        </div>
+        <div>
+          <label class="block text-[10px] font-bold text-slate-500 mb-1">歐規大型(顆)</label>
+          <input id="settle-car-lg" type="number" min="0" value="${state.settlementForm.qtyCarLg}" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-2 text-xs font-bold text-center">
+        </div>
+        <div>
+          <label class="block text-[10px] font-bold text-slate-500 mb-1">機車(顆)</label>
+          <input id="settle-moto" type="number" min="0" value="${state.settlementForm.qtyMoto}" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-2 text-xs font-bold text-center">
+        </div>
+      </div>
+
+      <div class="grid grid-cols-2 gap-2">
+        <div>
+          <label class="block text-[11px] font-bold text-slate-600 mb-1">廠商結算回收收益 ($)</label>
+          <input id="settle-revenue" type="number" min="0" value="${state.settlementForm.revenueAmount}" placeholder="例如：4200" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold">
+        </div>
+        <div>
+          <label class="block text-[11px] font-bold text-slate-600 mb-1">備註</label>
+          <input id="settle-note" type="text" value="${escapeHtml(state.settlementForm.note)}" placeholder="秤重/現金收款" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs">
+        </div>
+      </div>
+
+      <button onclick="submitRecycleSettlement()" class="w-full py-3 bg-slateDark hover:bg-slate-800 text-white font-bold rounded-xl text-xs shadow-md active:scale-95 transition flex items-center justify-center gap-1.5">
+        <i data-lucide="check-circle-2" class="w-4 h-4 text-line"></i>
+        確認環保清運結算並入帳
+      </button>
+    </div>
+
+    <!-- 歷史清運紀錄 -->
+    <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+      <div class="flex items-center justify-between mb-2.5">
+        <h3 class="text-xs font-bold text-slateDark">歷史清運紀錄 (${state.settlements.length})</h3>
+        <span class="text-[11px] font-bold text-line">累計收益 ${formatCurrency(totalRevenue)}</span>
+      </div>
+      ${
+        state.settlements.length === 0
+          ? `<p class="text-xs text-slate-400 text-center py-4">尚無清運結算紀錄</p>`
+          : `<div class="space-y-2">
+              ${state.settlements
+                .map(
+                  (s) => `
+                <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-100 text-xs">
+                  <div class="flex justify-between font-bold text-slateDark">
+                    <span>${escapeHtml(s.vendor_name)}</span>
+                    <span class="text-line">+${formatCurrency(s.revenue_amount)}</span>
+                  </div>
+                  <div class="flex justify-between text-[11px] text-slate-500 mt-1">
+                    <span>共 ${s.total_qty} 顆 (汽${s.qty_car_std}/大${s.qty_car_lg}/機${s.qty_moto})</span>
+                    <span>${formatRelativeTime(s.settled_at)}</span>
+                  </div>
+                </div>`
+                )
+                .join('')}
+            </div>`
+      }
+    </div>
+  `;
+}
+
+// ==================== 互動操作：總覽與盤點 ====================
+function filterLowStockAndGo() {
+  state.categoryFilter = '低庫存警示';
+  switchTab('inventory');
+}
+
+function quickScanSales() {
+  switchTab('sales');
+  setTimeout(() => triggerBarcodeScan(), 150);
+}
+
+function scrollToRecharge() {
+  const el = document.getElementById('recharge-section');
+  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function goToRecycleSettlement() {
+  state.logsSubTab = 'recycle_reports';
+  switchTab('logs');
+}
+
+function goToWarrantyLookup() {
+  state.logsSubTab = 'warranties';
+  switchTab('logs');
+}
+
+function quickRestock(batteryId) {
+  const bat = state.batteries.find((b) => b.id === batteryId);
+  if (bat) {
+    state.purchaseForm.batteryId = bat.id;
+    state.purchaseForm.unitCost = bat.cost;
+    state.purchaseForm.qty = Math.max(5, bat.safety_stock * 2 - bat.stock);
+    if (bat.supplier_id) state.purchaseForm.supplierId = bat.supplier_id;
+  }
+  switchTab('purchase');
+  showToast(`已帶入 ${bat.model} 建議補貨數量`, 'info');
+}
+
+async function completeRecharge(batteryId) {
+  const bat = state.batteries.find((b) => b.id === batteryId);
+  if (!bat) return;
+  try {
+    await updateBatteryFields(bat.id, {
+      needs_charge: false,
+      age_days: 0,
+      last_recharged_at: new Date().toISOString(),
+    });
+    await insertLog({
+      battery_id: bat.id,
+      model: bat.model,
+      brand: bat.brand,
+      log_type: 'adjust',
+      qty_change: 0,
+      unit_price: bat.price,
+      unit_cost: bat.cost,
+      amount: 0,
+      profit: 0,
+      note: `完成庫齡補電與電壓檢測 (批號 ${bat.batch} · 12.7V 正常)`,
+      operator_name: state.currentUser.displayName,
+      operator_role: state.currentUser.role,
+    });
+    showToast(`${bat.model} 已完成補電並寫入雲端！`, 'success');
+    await loadData(true);
+  } catch (err) {
+    showToast(`補電更新失敗：${err.message}`, 'error');
+  }
+}
+
+function handleSearch(val) {
+  state.searchQuery = val;
+  renderCurrentTab();
+  const input = document.getElementById('inventory-search-input');
+  if (input) {
+    input.focus();
+    input.setSelectionRange(val.length, val.length);
+  }
+}
+
+function handleWarrantySearch(val) {
+  state.warrantySearch = val;
+  renderCurrentTab();
+  const input = document.getElementById('warranty-search-input');
+  if (input) {
+    input.focus();
+    input.setSelectionRange(val.length, val.length);
+  }
+}
+
+function setCategoryFilter(cat) {
+  state.categoryFilter = cat;
+  renderCurrentTab();
+}
+
+function setLogFilter(filter) {
+  state.logFilter = filter;
+  renderCurrentTab();
+}
+
+function setLogsSubTab(subTab) {
+  state.logsSubTab = subTab;
+  renderCurrentTab();
+}
+
+// ==================== 底部抽屜：快速盤點 ====================
+function openStocktakeSheet(batteryId) {
+  const bat = state.batteries.find((b) => b.id === batteryId);
+  if (!bat) return;
+  state.activeStocktakeId = batteryId;
+
+  const content = document.getElementById('bottom-sheet-content');
+  content.innerHTML = `
+    <div class="flex items-start justify-between mb-4">
+      <div>
+        <span class="text-[11px] font-bold px-2 py-0.5 bg-slate-100 text-slate-600 rounded">${escapeHtml(bat.brand)} · ${escapeHtml(bat.category)}</span>
+        <h3 class="text-xl font-bold text-slateDark mt-1">${escapeHtml(bat.model)}</h3>
+        <p class="text-xs text-slate-400">批號 ${escapeHtml(bat.batch || '-')} · ${isManager() ? `進價 ${formatCurrency(bat.cost)} / ` : ''}售價 ${formatCurrency(bat.price)}</p>
+      </div>
+      <button onclick="closeBottomSheet()" class="p-1.5 bg-slate-100 rounded-full text-slate-500">
+        <i data-lucide="x" class="w-4 h-4"></i>
+      </button>
+    </div>
+
+    <div class="bg-slate-50 p-4 rounded-2xl border border-slate-200 mb-4">
+      <div class="text-xs font-bold text-slateDark mb-3 flex items-center gap-1.5">
+        <i data-lucide="clipboard-check" class="w-4 h-4 text-line"></i> 快速盤點調整
+      </div>
+      <div class="grid grid-cols-2 gap-3 mb-3">
+        <div class="bg-white p-2.5 rounded-xl border border-slate-200 text-center">
+          <div class="text-[10px] text-slate-400">帳面庫存</div>
+          <div class="text-lg font-bold text-slateDark">${bat.stock} 顆</div>
+        </div>
+        <div class="bg-white p-2.5 rounded-xl border border-line text-center">
+          <div class="text-[10px] text-line font-bold">實際盤點數量</div>
+          <input id="stocktake-actual-input" type="number" min="0" value="${bat.stock}" oninput="updateStocktakeDiff(${bat.stock})" class="w-full text-center text-lg font-bold text-slateDark focus:outline-none">
+        </div>
+      </div>
+      <div id="stocktake-diff-label" class="text-center text-xs font-bold text-slate-500 mb-3">盤點差異：0 顆 (帳實相符)</div>
+      <input id="stocktake-reason" type="text" placeholder="備註原因 (例：門市抽盤、瑕疵品退回)" class="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs focus:outline-none focus:border-line">
+    </div>
+
+    <div class="grid grid-cols-2 gap-2.5">
+      <button onclick="closeBottomSheet()" class="py-3 bg-slate-100 text-slate-600 font-bold rounded-xl text-xs">取消</button>
+      <button onclick="submitStocktake()" class="py-3 bg-slateDark text-white font-bold rounded-xl text-xs shadow-md active:scale-95 transition">確認寫入盤點</button>
+    </div>
+  `;
+  document.getElementById('bottom-sheet').classList.remove('hidden');
+  window.lucide?.createIcons();
+}
+
+function updateStocktakeDiff(bookStock) {
+  const actual = Number(document.getElementById('stocktake-actual-input').value);
+  const diff = actual - bookStock;
+  const label = document.getElementById('stocktake-diff-label');
+  if (diff === 0) {
+    label.className = 'text-center text-xs font-bold text-slate-500 mb-3';
+    label.textContent = '盤點差異：0 顆 (帳實相符)';
+  } else if (diff > 0) {
+    label.className = 'text-center text-xs font-bold text-line mb-3';
+    label.textContent = `盤點差異：+${diff} 顆 (盤盈)`;
+  } else {
+    label.className = 'text-center text-xs font-bold text-red-600 mb-3';
+    label.textContent = `盤點差異：${diff} 顆 (盤虧)`;
+  }
+}
+
+async function submitStocktake() {
+  const bat = state.batteries.find((b) => b.id === state.activeStocktakeId);
+  if (!bat) return;
+  const actual = Math.max(0, Number(document.getElementById('stocktake-actual-input').value));
+  const reason = document.getElementById('stocktake-reason').value.trim() || '門市日常盤點調整';
+  const diff = actual - bat.stock;
+
+  if (diff === 0) {
+    showToast('帳實相符，無需異動庫存', 'info');
+    closeBottomSheet();
+    return;
+  }
+
+  try {
+    await updateBatteryFields(bat.id, { stock: actual });
+    await insertLog({
+      battery_id: bat.id,
+      model: bat.model,
+      brand: bat.brand,
+      log_type: 'adjust',
+      qty_change: diff,
+      unit_price: bat.price,
+      unit_cost: bat.cost,
+      amount: 0,
+      profit: 0,
+      note: `${diff > 0 ? '盤盈' : '盤虧'}：${reason}`,
+      operator_name: state.currentUser.displayName,
+      operator_role: state.currentUser.role,
+    });
+    closeBottomSheet();
+    showToast(`${bat.model} 盤點完成 (${diff > 0 ? '+' : ''}${diff} 顆)`, 'success');
+    await loadData(true);
+  } catch (err) {
+    showToast(`盤點寫入失敗：${err.message}`, 'error');
+  }
+}
+
+// ==================== 底部抽屜：新增 / 編輯電池品項 ====================
+function openBatteryFormSheet(batteryId) {
+  const bat = batteryId ? state.batteries.find((b) => b.id === batteryId) : null;
+  const isEdit = Boolean(bat);
+  const nextSku = `BAT-${String(state.batteries.length + 1).padStart(2, '0')}`;
+
+  const content = document.getElementById('bottom-sheet-content');
+  content.innerHTML = `
+    <div class="flex items-center justify-between mb-4">
+      <h3 class="text-base font-bold text-slateDark">${isEdit ? '編輯電池品項' : '新增電池品項'}</h3>
+      <button onclick="closeBottomSheet()" class="p-1.5 bg-slate-100 rounded-full text-slate-500">
+        <i data-lucide="x" class="w-4 h-4"></i>
+      </button>
+    </div>
+
+    <div class="space-y-3 text-xs">
+      <div class="grid grid-cols-2 gap-2.5">
+        <div>
+          <label class="block font-bold text-slate-600 mb-1">SKU 編號 *</label>
+          <input id="bf-sku" type="text" value="${escapeHtml(bat?.sku_code || nextSku)}" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 font-mono font-bold">
+        </div>
+        <div>
+          <label class="block font-bold text-slate-600 mb-1">條碼 (掃碼用)</label>
+          <input id="bf-barcode" type="text" value="${escapeHtml(bat?.barcode || '')}" placeholder="EAN-13 / QR" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 font-mono">
+        </div>
+      </div>
+
+      <div class="grid grid-cols-2 gap-2.5">
+        <div>
+          <label class="block font-bold text-slate-600 mb-1">電池型號 *</label>
+          <input id="bf-model" type="text" value="${escapeHtml(bat?.model || '')}" placeholder="例：55B24L" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 font-bold">
+        </div>
+        <div>
+          <label class="block font-bold text-slate-600 mb-1">品牌 *</label>
+          <input id="bf-brand" type="text" value="${escapeHtml(bat?.brand || '')}" placeholder="例：YUASA 湯淺" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+        </div>
+      </div>
+
+      <div class="grid grid-cols-2 gap-2.5">
+        <div>
+          <label class="block font-bold text-slate-600 mb-1">分類</label>
+          <select id="bf-category" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 font-semibold">
+            ${DEFAULT_CONFIG.categories
+              .map((c) => `<option value="${c}" ${(bat?.category || '日規汽車') === c ? 'selected' : ''}>${c}</option>`)
+              .join('')}
+          </select>
+        </div>
+        <div>
+          <label class="block font-bold text-slate-600 mb-1">預設供應商</label>
+          <select id="bf-supplier" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 font-semibold">
+            <option value="">不指定</option>
+            ${state.suppliers
+              .map((s) => `<option value="${s.id}" ${bat?.supplier_id === s.id ? 'selected' : ''}>${escapeHtml(s.name)}</option>`)
+              .join('')}
+          </select>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-3 gap-2">
+        <div>
+          <label class="block font-bold text-slate-600 mb-1">現有庫存</label>
+          <input id="bf-stock" type="number" min="0" value="${bat?.stock ?? 0}" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-2 font-bold text-center">
+        </div>
+        <div>
+          <label class="block font-bold text-slate-600 mb-1">安全水位</label>
+          <input id="bf-safety" type="number" min="0" value="${bat?.safety_stock ?? 5}" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-2 font-bold text-center">
+        </div>
+        <div>
+          <label class="block font-bold text-slate-600 mb-1">製造批號</label>
+          <input id="bf-batch" type="text" value="${escapeHtml(bat?.batch || getCurrentWeekBatch())}" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-2 font-mono text-center">
+        </div>
+      </div>
+
+      <div class="grid ${isManager() ? 'grid-cols-2' : 'grid-cols-1'} gap-2.5">
+        <div>
+          <label class="block font-bold text-slate-600 mb-1">建議售價 ($) *</label>
+          <input id="bf-price" type="number" min="0" value="${bat?.price ?? 2500}" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 font-bold text-line">
+        </div>
+        ${
+          isManager()
+            ? `<div>
+                <label class="block font-bold text-slate-600 mb-1">進貨成本 ($) [店長]</label>
+                <input id="bf-cost" type="number" min="0" value="${bat?.cost ?? 1600}" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 font-bold">
+              </div>`
+            : `<input id="bf-cost" type="hidden" value="${bat?.cost ?? 0}">`
+        }
+      </div>
+
+      <div class="flex gap-2 pt-2">
+        ${
+          isEdit && isManager()
+            ? `<button onclick="handleArchiveBattery('${bat.id}')" class="px-3.5 py-3 bg-red-50 text-red-600 font-bold rounded-xl border border-red-200">下架</button>`
+            : ''
+        }
+        <button onclick="submitBatteryForm('${bat?.id || ''}')" class="flex-1 py-3 bg-line hover:bg-lineDark text-white font-bold rounded-xl shadow-md">
+          ${isEdit ? '儲存變更' : '新增電池品項'}
+        </button>
+      </div>
+    </div>
+  `;
+  document.getElementById('bottom-sheet').classList.remove('hidden');
+  window.lucide?.createIcons();
+}
+
+async function submitBatteryForm(id) {
+  const sku_code = document.getElementById('bf-sku').value.trim();
+  const barcode = document.getElementById('bf-barcode').value.trim() || null;
+  const model = document.getElementById('bf-model').value.trim();
+  const brand = document.getElementById('bf-brand').value.trim();
+  const category = document.getElementById('bf-category').value;
+  const supplier_id = document.getElementById('bf-supplier').value || null;
+  const stock = Math.max(0, Number(document.getElementById('bf-stock').value));
+  const safety_stock = Math.max(0, Number(document.getElementById('bf-safety').value));
+  const batch = document.getElementById('bf-batch').value.trim();
+  const price = Math.max(0, Number(document.getElementById('bf-price').value));
+  const cost = Math.max(0, Number(document.getElementById('bf-cost').value));
+
+  if (!sku_code || !model || !brand) {
+    showToast('請完整填寫 SKU、型號與品牌', 'error');
+    return;
+  }
+
+  try {
+    const payload = { sku_code, barcode, model, brand, category, supplier_id, stock, safety_stock, batch, price, cost };
+    if (id) payload.id = id;
+    await upsertBattery(payload);
+    closeBottomSheet();
+    showToast(id ? `已更新 ${model}` : `已新增電池品項 ${model}`, 'success');
+    await loadData(true);
+  } catch (err) {
+    showToast(`儲存失敗：${err.message}`, 'error');
+  }
+}
+
+async function handleArchiveBattery(id) {
+  if (!confirm('確定要下架此電池品項嗎？（歷史銷貨紀錄會保留）')) return;
+  try {
+    await archiveBattery(id);
+    closeBottomSheet();
+    showToast('已下架該電池品項', 'info');
+    await loadData(true);
+  } catch (err) {
+    showToast(`下架失敗：${err.message}`, 'error');
+  }
+}
+
+// ==================== 銷貨、掃碼與電子保固卡 ====================
+function updateSalesField(field, value) {
+  state.salesForm[field] = value;
+  if (field === 'batteryId') state.salesForm.qty = 1;
+  renderCurrentTab();
+}
+
+async function triggerBarcodeScan() {
+  // 1. 嘗試使用實機 LINE LIFF scanCodeV2
+  const realCode = await scanBarcodeWithLiff();
+  if (realCode === '__CANCELLED__') {
+    showToast('已取消掃描', 'info');
+    return;
+  }
+
+  if (realCode) {
+    const matched = state.batteries.find(
+      (b) =>
+        (b.barcode && b.barcode.toLowerCase() === realCode.toLowerCase()) ||
+        b.sku_code.toLowerCase() === realCode.toLowerCase() ||
+        b.model.toLowerCase() === realCode.toLowerCase()
+    );
+    if (matched) {
+      state.salesForm.batteryId = matched.id;
+      state.salesForm.qty = 1;
+      showToast(`實機掃碼成功！已帶入 ${matched.model} (${matched.brand})`, 'success');
+      renderCurrentTab();
+    } else {
+      showToast(`掃描結果「${realCode}」未對應到現有電池條碼`, 'warning');
+    }
+    return;
+  }
+
+  // 2. 瀏覽器環境模擬掃描動畫
+  const overlay = document.getElementById('scanner-overlay');
+  overlay.classList.remove('hidden');
+  window.lucide?.createIcons();
+
+  setTimeout(() => {
+    overlay.classList.add('hidden');
+    const available = state.batteries.filter((b) => b.stock > 0);
+    const picked = available[Math.floor(Math.random() * available.length)] || state.batteries[0];
+    if (picked) {
+      state.salesForm.batteryId = picked.id;
+      state.salesForm.qty = 1;
+      showToast(`模擬掃碼成功！已帶入 ${picked.model} (${picked.brand})`, 'success');
+      renderCurrentTab();
+    }
+  }, 1100);
+}
+
+async function submitSale() {
+  const bat = state.batteries.find((b) => b.id === state.salesForm.batteryId);
+  if (!bat) return;
+  if (bat.stock < state.salesForm.qty) {
+    showToast(`庫存不足！${bat.model} 僅剩 ${bat.stock} 顆`, 'error');
+    return;
+  }
+
+  const customerName = state.salesForm.customer.trim() || '現場零售車主';
+  const phone = state.salesForm.phone.trim();
+  const subtotal = bat.price * state.salesForm.qty;
+  const discount = state.salesForm.hasRecycle
+    ? DEFAULT_CONFIG.recycleOptions[state.salesForm.recycleType].discount
+    : 0;
+  const finalTotal = Math.max(0, subtotal - discount);
+  const profit = finalTotal - bat.cost * state.salesForm.qty;
+  const newStock = bat.stock - state.salesForm.qty;
+
+  const today = new Date();
+  const expire = new Date(today);
+  expire.setMonth(expire.getMonth() + state.salesForm.warrantyMonths);
+  const warrantyNo = `HLF-${formatDateYMD(today).replace(/-/g, '')}-${String(Date.now()).slice(-4)}`;
+
+  try {
+    // 1. 扣除庫存
+    await updateBatteryFields(bat.id, { stock: newStock });
+
+    // 2. 寫入銷貨紀錄
+    await insertLog({
+      battery_id: bat.id,
+      model: bat.model,
+      brand: bat.brand,
+      log_type: 'sales',
+      qty_change: -state.salesForm.qty,
+      unit_price: bat.price,
+      unit_cost: bat.cost,
+      amount: finalTotal,
+      profit,
+      note: `${customerName} · 保固 ${state.salesForm.warrantyMonths} 個月${
+        state.salesForm.hasRecycle ? ` (含舊電池折抵 -$${discount})` : ''
+      }`,
+      operator_name: state.currentUser.displayName,
+      operator_role: state.currentUser.role,
+    });
+
+    // 3. 若有舊電池回收，更新暫存並寫入回收紀錄
+    if (state.salesForm.hasRecycle) {
+      const rType = state.salesForm.recycleType;
+      const updatedPending = {
+        ...state.recyclePending,
+        [rType]: Number(state.recyclePending[rType] || 0) + 1,
+      };
+      updatedPending.total =
+        Number(updatedPending.car_std || 0) + Number(updatedPending.car_lg || 0) + Number(updatedPending.moto || 0);
+      await saveSetting('recycle_pending', updatedPending);
+
+      await insertLog({
+        battery_id: null,
+        model: DEFAULT_CONFIG.recycleOptions[rType].label,
+        brand: '回收暫存',
+        log_type: 'recycle',
+        qty_change: 1,
+        unit_price: 0,
+        unit_cost: 0,
+        amount: -discount,
+        profit: 0,
+        note: `配合 ${customerName} 銷貨回收`,
+        operator_name: state.currentUser.displayName,
+        operator_role: state.currentUser.role,
+      });
+    }
+
+    // 4. 建立電子保固卡
+    const warranty = await insertWarranty({
+      warranty_no: warrantyNo,
+      battery_id: bat.id,
+      model: bat.model,
+      brand: bat.brand,
+      batch: bat.batch || '',
+      customer_name: customerName,
+      phone,
+      line_user_id: state.currentUser.lineUserId || '',
+      qty: state.salesForm.qty,
+      warranty_months: state.salesForm.warrantyMonths,
+      installed_at: formatDateYMD(today),
+      expires_at: formatDateYMD(expire),
+      final_amount: finalTotal,
+      has_recycle: state.salesForm.hasRecycle,
+      recycle_discount: discount,
+      operator_name: state.currentUser.displayName,
+    });
+
+    // 5. 若觸發低庫存水位，非同步呼叫 n8n Webhook 推播警報
+    if (newStock <= bat.safety_stock) {
+      triggerN8nEvent(state.storeConfig.n8nWebhookUrl, {
+        eventType: 'low_stock_alert',
+        lineTargetId: state.storeConfig.lineNotifyTargetId,
+        message: `⚠️【合力發低庫存警報】\n型號：${bat.brand} ${bat.model}\n目前庫存：${newStock} 顆（安全水位 ${bat.safety_stock} 顆）\n剛完成銷貨：${customerName} (-${state.salesForm.qty} 顆)\n經手人員：${state.currentUser.displayName}`,
+      });
+    }
+
+    state.salesForm.customer = '';
+    state.salesForm.phone = '';
+    await loadData(true);
+    showWarrantyModal(warranty);
+    showToast('出貨完成！已同步雲端並建立電子保固卡', 'success');
+  } catch (err) {
+    showToast(`出貨失敗：${err.message}`, 'error');
+  }
+}
+
+function openWarrantyById(id) {
+  const w = state.warranties.find((item) => item.id === id);
+  if (w) showWarrantyModal(w);
+}
+
+function showWarrantyModal(w) {
+  state.activeWarranty = w;
+  const cardBody = document.getElementById('warranty-card-body');
+  cardBody.innerHTML = `
+    <div class="bg-slateDark text-white p-4 relative overflow-hidden">
+      <div class="flex items-center justify-between">
+        <span class="text-[10px] font-bold tracking-widest text-line uppercase">電子保固憑證</span>
+        <span class="text-[10px] bg-white/10 px-2 py-0.5 rounded-full">合力發電池</span>
+      </div>
+      <h3 class="text-lg font-bold mt-1">${escapeHtml(w.brand)} ${escapeHtml(w.model)}</h3>
+      <p class="text-[11px] text-slate-300 mt-0.5 font-mono">單號：${escapeHtml(w.warranty_no)} · 保固 ${w.warranty_months} 個月</p>
+    </div>
+    <div class="p-4 space-y-2.5 text-xs">
+      <div class="flex justify-between py-1 border-b border-slate-100">
+        <span class="text-slate-400">車牌 / 車主</span>
+        <span class="font-bold text-slateDark">${escapeHtml(w.customer_name)}</span>
+      </div>
+      ${
+        w.phone
+          ? `<div class="flex justify-between py-1 border-b border-slate-100">
+              <span class="text-slate-400">聯絡電話</span>
+              <span class="font-medium text-slateDark">${escapeHtml(w.phone)}</span>
+            </div>`
+          : ''
+      }
+      <div class="flex justify-between py-1 border-b border-slate-100">
+        <span class="text-slate-400">製造批號</span>
+        <span class="font-mono font-bold text-slateDark">${escapeHtml(w.batch || '-')}</span>
+      </div>
+      <div class="flex justify-between py-1 border-b border-slate-100">
+        <span class="text-slate-400">安裝日期</span>
+        <span class="font-medium text-slateDark">${escapeHtml(w.installed_at)}</span>
+      </div>
+      <div class="flex justify-between py-1 border-b border-slate-100">
+        <span class="text-slate-400">保固到期日</span>
+        <span class="font-bold text-line">${escapeHtml(w.expires_at)}</span>
+      </div>
+      <div class="flex justify-between py-1">
+        <span class="text-slate-400">實付金額</span>
+        <span class="font-bold text-slateDark">${formatCurrency(w.final_amount)}</span>
+      </div>
+      <div class="mt-3 bg-slate-50 p-2.5 rounded-xl text-[10px] text-slate-500 leading-relaxed">
+        感謝您選擇合力發電池！日後回廠免費健檢與保固出險出示本電子保固卡即可。
+      </div>
+    </div>
+  `;
+  document.getElementById('warranty-modal').classList.remove('hidden');
+  window.lucide?.createIcons();
+}
+
+async function handleShareWarrantyCard() {
+  if (!state.activeWarranty) return;
+  try {
+    const res = await shareWarrantyCard(state.activeWarranty);
+    if (res.mode === 'liff_share_target_picker') {
+      showToast(res.sent ? '已透過 LINE 分享電子保固卡給車主！' : '已取消分享', res.sent ? 'success' : 'info');
+    } else {
+      showToast('已複製保固卡文字（於 LINE App 內開啟將直接發送 Flex Message 卡片）', 'info');
+    }
+  } catch (err) {
+    showToast(`分享失敗：${err.message}`, 'error');
+  }
+}
+
+function closeWarrantyModal() {
+  document.getElementById('warranty-modal').classList.add('hidden');
+}
+
+// ==================== 進貨操作 ====================
+function handlePurchaseBatteryChange(batId) {
+  state.purchaseForm.batteryId = batId;
+  const bat = state.batteries.find((b) => b.id === batId);
+  if (bat) {
+    state.purchaseForm.unitCost = bat.cost;
+    if (bat.supplier_id) state.purchaseForm.supplierId = bat.supplier_id;
+  }
+  renderCurrentTab();
+}
+
+function updatePurchaseCalc(field, val) {
+  state.purchaseForm[field] = Math.max(0, Number(val));
+  const total = state.purchaseForm.qty * state.purchaseForm.unitCost;
+  const el = document.getElementById('purchase-total-display');
+  if (el) el.textContent = formatCurrency(total);
+}
+
+async function submitPurchase() {
+  const bat = state.batteries.find((b) => b.id === state.purchaseForm.batteryId);
+  const sup = state.suppliers.find((s) => s.id === state.purchaseForm.supplierId);
+  if (!bat) return;
+  if (state.purchaseForm.qty <= 0) {
+    showToast('請輸入大於 0 的入庫數量', 'error');
+    return;
+  }
+
+  const unitCost = isManager() ? state.purchaseForm.unitCost : bat.cost;
+  const totalCost = state.purchaseForm.qty * unitCost;
+  const newBatch = state.purchaseForm.batch.trim() || bat.batch;
+
+  try {
+    await updateBatteryFields(bat.id, {
+      stock: bat.stock + state.purchaseForm.qty,
+      cost: unitCost,
+      batch: newBatch,
+      age_days: 0,
+      needs_charge: false,
+      supplier_id: sup?.id || bat.supplier_id,
+    });
+
+    await insertLog({
+      battery_id: bat.id,
+      model: bat.model,
+      brand: bat.brand,
+      log_type: 'purchase',
+      qty_change: state.purchaseForm.qty,
+      unit_price: bat.price,
+      unit_cost: unitCost,
+      amount: totalCost,
+      profit: 0,
+      note: `${sup ? sup.name : '供應商'} 進貨 · 批號 ${newBatch}`,
+      operator_name: state.currentUser.displayName,
+      operator_role: state.currentUser.role,
+    });
+
+    showToast(`${bat.model} 已入庫 +${state.purchaseForm.qty} 顆！`, 'success');
+    await loadData(true);
+    switchTab('inventory');
+  } catch (err) {
+    showToast(`入庫失敗：${err.message}`, 'error');
+  }
+}
+
+// ==================== 回收清運結算 & CSV 匯出 ====================
+async function submitRecycleSettlement() {
+  const vendorName = document.getElementById('settle-vendor').value.trim() || '環保回收廠商';
+  const qtyCarStd = Math.max(0, Number(document.getElementById('settle-car-std').value));
+  const qtyCarLg = Math.max(0, Number(document.getElementById('settle-car-lg').value));
+  const qtyMoto = Math.max(0, Number(document.getElementById('settle-moto').value));
+  const revenueAmount = Math.max(0, Number(document.getElementById('settle-revenue').value));
+  const note = document.getElementById('settle-note').value.trim();
+  const totalQty = qtyCarStd + qtyCarLg + qtyMoto;
+
+  if (totalQty <= 0) {
+    showToast('請輸入大於 0 的清運顆數', 'error');
+    return;
+  }
+
+  try {
+    await insertRecycleSettlement({
+      vendor_name: vendorName,
+      qty_car_std: qtyCarStd,
+      qty_car_lg: qtyCarLg,
+      qty_moto: qtyMoto,
+      total_qty: totalQty,
+      revenue_amount: revenueAmount,
+      note,
+      operator_name: state.currentUser.displayName,
+    });
+
+    // 扣減暫存數量
+    const newPending = {
+      car_std: Math.max(0, Number(state.recyclePending.car_std || 0) - qtyCarStd),
+      car_lg: Math.max(0, Number(state.recyclePending.car_lg || 0) - qtyCarLg),
+      moto: Math.max(0, Number(state.recyclePending.moto || 0) - qtyMoto),
+    };
+    newPending.total = newPending.car_std + newPending.car_lg + newPending.moto;
+    await saveSetting('recycle_pending', newPending);
+
+    await insertLog({
+      battery_id: null,
+      model: `環保清運結算 (${vendorName})`,
+      brand: '舊電池清運',
+      log_type: 'recycle_settlement',
+      qty_change: -totalQty,
+      unit_price: 0,
+      unit_cost: 0,
+      amount: revenueAmount,
+      profit: revenueAmount,
+      note: `清運 ${totalQty} 顆 (汽${qtyCarStd}/大${qtyCarLg}/機${qtyMoto})${note ? ' · ' + note : ''}`,
+      operator_name: state.currentUser.displayName,
+      operator_role: state.currentUser.role,
+    });
+
+    triggerN8nEvent(state.storeConfig.n8nWebhookUrl, {
+      eventType: 'recycle_settlement',
+      lineTargetId: state.storeConfig.lineNotifyTargetId,
+      message: `♻️【合力發舊電池清運結算】\n廠商：${vendorName}\n清運總數：${totalQty} 顆 (汽${qtyCarStd}/大${qtyCarLg}/機${qtyMoto})\n回收收益：${formatCurrency(revenueAmount)}\n經手人員：${state.currentUser.displayName}`,
+    });
+
+    showToast(`已完成清運結算 ${totalQty} 顆，收益 ${formatCurrency(revenueAmount)}`, 'success');
+    await loadData(true);
+  } catch (err) {
+    showToast(`清運結算失敗：${err.message}`, 'error');
+  }
+}
+
+function handleExport(type) {
+  if (type === 'inventory') {
+    exportInventoryCsv(state.batteries, isManager());
+    showToast('已匯出庫存盤點表 CSV', 'success');
+  } else if (type === 'sales') {
+    exportSalesProfitCsv(state.logs, isManager());
+    showToast(`已匯出銷貨${isManager() ? '毛利' : '明細'}報表 CSV`, 'success');
+  } else if (type === 'warranties') {
+    exportWarrantiesCsv(state.warranties);
+    showToast('已匯出電子保固名冊 CSV', 'success');
+  }
+}
+
+// ==================== 系統設定抽屜 (角色權限 / 供應商 / LIFF & n8n) ====================
+function openSettingsSheet(subTab = 'role') {
+  state.settingsSubTab = subTab;
+  renderSettingsSheet();
+  document.getElementById('bottom-sheet').classList.remove('hidden');
+}
+
+function renderSettingsSheet() {
+  const tabs = [
+    { key: 'role', label: '角色權限' },
+    { key: 'suppliers', label: '供應商管理' },
+    { key: 'integrations', label: 'LIFF & n8n' },
+  ];
+
+  const content = document.getElementById('bottom-sheet-content');
+  content.innerHTML = `
+    <div class="flex items-center justify-between mb-3">
+      <h3 class="text-base font-bold text-slateDark flex items-center gap-1.5">
+        <i data-lucide="settings" class="w-4 h-4 text-line"></i> 系統管理與設定
+      </h3>
+      <button onclick="closeBottomSheet()" class="p-1.5 bg-slate-100 rounded-full text-slate-500">
+        <i data-lucide="x" class="w-4 h-4"></i>
+      </button>
+    </div>
+
+    <div class="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-xl mb-4">
+      ${tabs
+        .map(
+          (t) => `
+        <button onclick="switchSettingsSubTab('${t.key}')" class="py-1.5 rounded-lg text-xs font-bold transition ${
+            state.settingsSubTab === t.key ? 'bg-white text-slateDark shadow-xs' : 'text-slate-500'
+          }">${t.label}</button>`
+        )
+        .join('')}
+    </div>
+
+    ${state.settingsSubTab === 'role' ? renderRoleSettings() : ''}
+    ${state.settingsSubTab === 'suppliers' ? renderSupplierSettings() : ''}
+    ${state.settingsSubTab === 'integrations' ? renderIntegrationSettings() : ''}
+  `;
+  window.lucide?.createIcons();
+}
+
+function switchSettingsSubTab(tab) {
+  state.settingsSubTab = tab;
+  renderSettingsSheet();
+}
+
+function renderRoleSettings() {
+  const isLive = liffState.mode === 'liff_live';
+  return `
+    <div class="space-y-3 text-xs">
+      ${
+        !isLive
+          ? `<div class="bg-slate-50 p-3 rounded-xl border border-slate-200">
+              <div class="font-bold text-slateDark mb-2">快速切換操作角色（僅瀏覽器預覽模式可用）</div>
+              <div class="grid grid-cols-2 gap-2">
+                <button onclick="switchDemoRole('manager')" class="p-2.5 rounded-xl border text-left transition ${
+                  isManager() ? 'bg-amber-50 border-amber-400 text-amber-900' : 'bg-white border-slate-200 text-slate-600'
+                }">
+                  <div class="font-bold">👑 陳店長 (Manager)</div>
+                  <div class="text-[10px] opacity-80 mt-0.5">可看成本、毛利、下架與完整報表</div>
+                </button>
+                <button onclick="switchDemoRole('technician')" class="p-2.5 rounded-xl border text-left transition ${
+                  !isManager() ? 'bg-line/10 border-line text-slateDark' : 'bg-white border-slate-200 text-slate-600'
+                }">
+                  <div class="font-bold">🔧 王技師 (Tech)</div>
+                  <div class="text-[10px] opacity-80 mt-0.5">隱藏進貨成本與毛利，專注門市作業</div>
+                </button>
+              </div>
+            </div>`
+          : `<div class="bg-slate-50 p-3 rounded-xl border border-slate-200 text-slate-600">
+              目前為 <strong>LINE LIFF 實機登入模式</strong>，角色由系統白名單自動判定。
+            </div>`
+      }
+
+      ${
+        liffState.profile
+          ? `<div class="bg-line/5 border border-line/30 p-3 rounded-xl">
+              <div class="font-bold text-slateDark">您的實機 LINE User ID：</div>
+              <div class="font-mono text-[11px] text-slate-600 break-all mt-1">${escapeHtml(liffState.profile.userId)}</div>
+            </div>`
+          : ''
+      }
+
+      <div>
+        <div class="font-bold text-slateDark mb-2">員工白名單 (${state.staff.length})</div>
+        <div class="space-y-1.5 mb-3">
+          ${state.staff
+            .map(
+              (st) => `
+            <div class="flex items-center justify-between bg-white p-2.5 rounded-xl border border-slate-200">
+              <div>
+                <div class="font-bold text-slateDark">${escapeHtml(st.display_name)} <span class="text-[10px] font-normal text-slate-400">${escapeHtml(st.title)}</span></div>
+                <div class="text-[10px] font-mono text-slate-400">${escapeHtml(st.line_user_id || '-')}</div>
+              </div>
+              <button onclick="toggleStaffRole('${st.id}', '${st.role === 'manager' ? 'technician' : 'manager'}')" class="px-2.5 py-1 rounded-lg text-[10px] font-bold ${
+                st.role === 'manager' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'
+              }">
+                ${st.role === 'manager' ? '店長' : '技師'} ↻
+              </button>
+            </div>`
+            )
+            .join('')}
+        </div>
+
+        <div class="bg-slate-50 p-3 rounded-xl border border-slate-200 space-y-2">
+          <div class="font-bold text-slateDark">新增員工 LINE 帳號綁定</div>
+          <div class="grid grid-cols-2 gap-2">
+            <input id="staff-name" type="text" placeholder="姓名 (如：林技師)" class="bg-white border border-slate-200 rounded-lg px-2.5 py-1.5">
+            <select id="staff-role" class="bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 font-semibold">
+              <option value="technician">技師 (隱藏成本)</option>
+              <option value="manager">店長 (完整權限)</option>
+            </select>
+          </div>
+          <input id="staff-line-id" type="text" placeholder="LINE User ID (Uxxxxxxxx...)" value="${escapeHtml(liffState.profile?.userId || '')}" class="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 font-mono">
+          <button onclick="submitAddStaff()" class="w-full py-2 bg-slateDark text-white font-bold rounded-lg">新增員工權限</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderSupplierSettings() {
+  return `
+    <div class="space-y-3 text-xs">
+      <div class="space-y-2 max-h-48 overflow-y-auto no-scrollbar">
+        ${state.suppliers
+          .map(
+            (s) => `
+          <div class="bg-white p-3 rounded-xl border border-slate-200 flex items-start justify-between gap-2">
+            <div>
+              <div class="font-bold text-slateDark">${escapeHtml(s.name)}</div>
+              <div class="text-[11px] text-slate-500 mt-0.5">${escapeHtml(s.contact_name || '未填聯絡人')} · ${escapeHtml(s.phone || '無電話')}</div>
+              ${s.note ? `<div class="text-[10px] text-slate-400 mt-0.5">${escapeHtml(s.note)}</div>` : ''}
+            </div>
+            ${
+              isManager()
+                ? `<button onclick="handleArchiveSupplier('${s.id}')" class="text-[10px] text-red-500 font-bold px-2 py-1 bg-red-50 rounded-lg">停用</button>`
+                : ''
+            }
+          </div>`
+          )
+          .join('')}
+      </div>
+
+      <div class="bg-slate-50 p-3 rounded-xl border border-slate-200 space-y-2">
+        <div class="font-bold text-slateDark">新增供應商</div>
+        <input id="sup-name" type="text" placeholder="供應商名稱 *" class="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-2">
+        <div class="grid grid-cols-2 gap-2">
+          <input id="sup-contact" type="text" placeholder="聯絡人" class="bg-white border border-slate-200 rounded-lg px-2.5 py-2">
+          <input id="sup-phone" type="tel" placeholder="電話" class="bg-white border border-slate-200 rounded-lg px-2.5 py-2">
+        </div>
+        <input id="sup-note" type="text" placeholder="備註 (如：月結30天、每週三配送)" class="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-2">
+        <button onclick="submitAddSupplier()" class="w-full py-2.5 bg-line text-white font-bold rounded-xl">新增供應商</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderIntegrationSettings() {
+  const cfg = state.storeConfig;
+  return `
+    <div class="space-y-3 text-xs">
+      <div>
+        <label class="block font-bold text-slate-600 mb-1">LINE LIFF ID</label>
+        <input id="cfg-liff-id" type="text" value="${escapeHtml(cfg.liffId || '')}" placeholder="例：200xxxxxxx-xxxxxxxx" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 font-mono">
+        <p class="text-[10px] text-slate-400 mt-1">填入後於 LINE App 開啟即可啟用實機登入、scanCodeV2 掃碼與 Flex 保固卡分享</p>
+      </div>
+
+      <div>
+        <label class="block font-bold text-slate-600 mb-1">n8n 事件通知 Webhook URL</label>
+        <input id="cfg-webhook-url" type="url" value="${escapeHtml(cfg.n8nWebhookUrl || '')}" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 font-mono text-[11px]">
+      </div>
+
+      <div>
+        <label class="block font-bold text-slate-600 mb-1">LINE 通知對象 ID (店長 User ID 或門市群組 Group ID)</label>
+        <input id="cfg-line-target" type="text" value="${escapeHtml(cfg.lineNotifyTargetId || '')}" placeholder="Uxxxxxxxx... 或 Cxxxxxxxx..." class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 font-mono">
+        <p class="text-[10px] text-slate-400 mt-1">低庫存即時警報與每日 09:00 庫存晨報將推播至此對象</p>
+      </div>
+
+      <div class="grid grid-cols-2 gap-2 pt-1">
+        <button onclick="testN8nWebhook()" class="py-2.5 bg-slate-100 hover:bg-slate-200 text-slateDark font-bold rounded-xl">測試 n8n 連線</button>
+        <button onclick="submitIntegrationSettings()" class="py-2.5 bg-line hover:bg-lineDark text-white font-bold rounded-xl">儲存設定</button>
+      </div>
+
+      ${
+        !liffState.isLoggedIn && cfg.liffId
+          ? `<button onclick="triggerLineLogin()" class="w-full py-2.5 bg-slateDark text-white font-bold rounded-xl">立即使用 LINE 帳號登入</button>`
+          : ''
+      }
+    </div>
+  `;
+}
+
+function switchDemoRole(role) {
+  if (role === 'manager') {
+    state.currentUser = {
+      lineUserId: 'DEMO_MANAGER',
+      displayName: '陳店長',
+      role: 'manager',
+      title: '門市店長',
+      pictureUrl: '',
+    };
+  } else {
+    state.currentUser = {
+      lineUserId: 'DEMO_TECH',
+      displayName: '王技師',
+      role: 'technician',
+      title: '門市倉管技師',
+      pictureUrl: '',
+    };
+  }
+  updateHeaderUI();
+  renderCurrentTab();
+  renderSettingsSheet();
+  showToast(`已切換為「${state.currentUser.displayName}」(${role === 'manager' ? '店長權限' : '技師權限'})`, 'info');
+}
+
+async function toggleStaffRole(staffId, newRole) {
+  if (!isManager()) {
+    showToast('僅店長權限可變更員工角色', 'error');
+    return;
+  }
+  try {
+    await upsertStaff({ id: staffId, role: newRole, title: newRole === 'manager' ? '門市店長' : '門市倉管技師' });
+    showToast('已更新員工權限', 'success');
+    await loadData(true);
+    renderSettingsSheet();
+  } catch (err) {
+    showToast(`更新失敗：${err.message}`, 'error');
+  }
+}
+
+async function submitAddStaff() {
+  if (!isManager()) {
+    showToast('僅店長權限可新增員工帳號', 'error');
+    return;
+  }
+  const display_name = document.getElementById('staff-name').value.trim();
+  const role = document.getElementById('staff-role').value;
+  const line_user_id = document.getElementById('staff-line-id').value.trim();
+  if (!display_name || !line_user_id) {
+    showToast('請填寫姓名與 LINE User ID', 'error');
+    return;
+  }
+  try {
+    await upsertStaff({
+      display_name,
+      role,
+      line_user_id,
+      title: role === 'manager' ? '門市店長' : '門市技師',
+    });
+    showToast(`已新增 ${display_name} 權限`, 'success');
+    await loadData(true);
+    renderSettingsSheet();
+  } catch (err) {
+    showToast(`新增失敗：${err.message}`, 'error');
+  }
+}
+
+async function submitAddSupplier() {
+  const name = document.getElementById('sup-name').value.trim();
+  const contact_name = document.getElementById('sup-contact').value.trim();
+  const phone = document.getElementById('sup-phone').value.trim();
+  const note = document.getElementById('sup-note').value.trim();
+  if (!name) {
+    showToast('請輸入供應商名稱', 'error');
+    return;
+  }
+  try {
+    await upsertSupplier({ name, contact_name, phone, note });
+    showToast(`已新增供應商 ${name}`, 'success');
+    await loadData(true);
+    renderSettingsSheet();
+  } catch (err) {
+    showToast(`新增供應商失敗：${err.message}`, 'error');
+  }
+}
+
+async function handleArchiveSupplier(id) {
+  if (!confirm('確定要停用此供應商嗎？')) return;
+  try {
+    await archiveSupplier(id);
+    showToast('已停用供應商', 'info');
+    await loadData(true);
+    renderSettingsSheet();
+  } catch (err) {
+    showToast(`停用失敗：${err.message}`, 'error');
+  }
+}
+
+async function submitIntegrationSettings() {
+  if (!isManager()) {
+    showToast('僅店長權限可修改系統整合設定', 'error');
+    return;
+  }
+  const newConfig = {
+    ...state.storeConfig,
+    liffId: document.getElementById('cfg-liff-id').value.trim(),
+    n8nWebhookUrl: document.getElementById('cfg-webhook-url').value.trim(),
+    lineNotifyTargetId: document.getElementById('cfg-line-target').value.trim(),
+  };
+  try {
+    await saveSetting('store_config', newConfig);
+    state.storeConfig = newConfig;
+    showToast('系統整合設定已儲存至 Supabase！', 'success');
+    closeBottomSheet();
+  } catch (err) {
+    showToast(`儲存失敗：${err.message}`, 'error');
+  }
+}
+
+async function testN8nWebhook() {
+  const webhookUrl = document.getElementById('cfg-webhook-url').value.trim();
+  const targetId = document.getElementById('cfg-line-target').value.trim();
+  showToast('正在發送測試事件至 n8n...', 'info');
+  const res = await triggerN8nEvent(webhookUrl, {
+    eventType: 'connection_test',
+    lineTargetId: targetId,
+    message: `✅【合力發電池 進銷存系統連線測試】\n操作人員：${state.currentUser.displayName}\n時間：${new Date().toLocaleString('zh-TW', { hour12: false })}`,
+  });
+  if (res.ok) {
+    showToast(res.data?.notified ? 'n8n 連線成功，已推播測試訊息至 LINE！' : 'n8n Webhook 連線正常（尚未設定 LINE 推播對象 ID）', 'success');
+  } else {
+    showToast(`n8n 測試失敗 (${res.status || res.error || '網路錯誤'})`, 'error');
+  }
+}
+
+function closeBottomSheet() {
+  document.getElementById('bottom-sheet').classList.add('hidden');
+}
+
+function handleCloseWindow() {
+  if (!closeLiffWindow()) {
+    showToast('目前為瀏覽器預覽模式（於 LINE App 內將關閉 LIFF 視窗）', 'info');
+  }
+}
+
+// 掛載全域函式供 HTML 事件使用
+Object.assign(window, {
+  state,
+  switchTab,
+  loadData,
+  filterLowStockAndGo,
+  quickScanSales,
+  scrollToRecharge,
+  goToRecycleSettlement,
+  goToWarrantyLookup,
+  quickRestock,
+  completeRecharge,
+  handleSearch,
+  handleWarrantySearch,
+  setCategoryFilter,
+  setLogFilter,
+  setLogsSubTab,
+  openStocktakeSheet,
+  updateStocktakeDiff,
+  submitStocktake,
+  openBatteryFormSheet,
+  submitBatteryForm,
+  handleArchiveBattery,
+  updateSalesField,
+  triggerBarcodeScan,
+  submitSale,
+  openWarrantyById,
+  handleShareWarrantyCard,
+  closeWarrantyModal,
+  handlePurchaseBatteryChange,
+  updatePurchaseCalc,
+  submitPurchase,
+  submitRecycleSettlement,
+  handleExport,
+  openSettingsSheet,
+  switchSettingsSubTab,
+  switchDemoRole,
+  toggleStaffRole,
+  submitAddStaff,
+  submitAddSupplier,
+  handleArchiveSupplier,
+  submitIntegrationSettings,
+  testN8nWebhook,
+  triggerLineLogin,
+  closeBottomSheet,
+  handleCloseWindow,
+});
+
+// 啟動應用程式
+window.addEventListener('DOMContentLoaded', bootstrap);

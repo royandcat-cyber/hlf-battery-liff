@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>合力發電池 - LINE LIFF 進銷存系統</title>
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Google Fonts: Noto Sans TC & Inter -->
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <!-- Lucide Icons CDN -->
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <!-- LINE LIFF SDK v2 -->
+  <script charset="utf-8" src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'Noto Sans TC', 'sans-serif'],
+          },
+          colors: {
+            line: '#06C755',
+            lineDark: '#05a647',
+            slateDark: '#1E293B',
+          }
+        }
+      }
+    };
+  </script>
+  <link rel="stylesheet" href="./css/styles.css">
+</head>
+<body class="bg-slate-900 text-slate-800 antialiased min-h-[100dvh] flex items-center justify-center md:p-6">
+
+  <!-- 手機外框容器 (桌面版置中 430px 模擬 LINE LIFF，手機版全螢幕) -->
+  <div id="app-shell" class="w-full max-w-[430px] h-[100dvh] md:h-[850px] md:max-h-[92vh] bg-slate-50 md:rounded-[2.25rem] md:border-[8px] md:border-slate-800 shadow-2xl flex flex-col overflow-hidden relative">
+
+    <!-- LINE LIFF 頂部狀態列 -->
+    <header class="bg-slateDark text-white px-4 py-3 flex items-center justify-between shrink-0 z-20 shadow-sm">
+      <div class="flex items-center gap-2.5">
+        <div class="w-8 h-8 rounded-lg bg-line flex items-center justify-center shadow-inner shrink-0">
+          <i data-lucide="battery-charging" class="w-5 h-5 text-white"></i>
+        </div>
+        <div>
+          <h1 class="text-sm font-bold tracking-wide leading-tight flex items-center gap-1.5">
+            合力發電池 進銷存
+            <span id="header-mode-badge" class="text-[10px] font-bold bg-sky-500/20 text-sky-300 px-1.5 py-0.5 rounded">LIFF</span>
+          </h1>
+          <p id="header-user-info" class="text-[11px] text-slate-300 flex items-center gap-1 mt-0.5">
+            <span class="w-1.5 h-1.5 rounded-full bg-line inline-block"></span>
+            載入中...
+          </p>
+        </div>
+      </div>
+      <div class="flex items-center gap-1">
+        <button onclick="loadData(true)" class="p-2 rounded-full hover:bg-slate-700/80 active:scale-95 transition text-slate-300 hover:text-white" aria-label="重新整理" title="重新同步雲端資料">
+          <i id="header-sync-dot" data-lucide="refresh-cw" class="w-4 h-4"></i>
+        </button>
+        <button onclick="openSettingsSheet('role')" class="p-2 rounded-full hover:bg-slate-700/80 active:scale-95 transition text-slate-300 hover:text-white" aria-label="系統設定" title="權限、供應商與整合設定">
+          <i data-lucide="settings" class="w-4 h-4"></i>
+        </button>
+        <button onclick="handleCloseWindow()" class="p-2 rounded-full hover:bg-slate-700/80 active:scale-95 transition text-slate-300 hover:text-white" aria-label="關閉">
+          <i data-lucide="x" class="w-4 h-4"></i>
+        </button>
+      </div>
+    </header>
+
+    <!-- Toast 提示訊息容器 -->
+    <div id="toast-container" class="absolute top-16 left-4 right-4 z-50 pointer-events-none flex flex-col gap-2"></div>
+
+    <!-- 主內容滾動區 -->
+    <main id="main-content" class="flex-1 overflow-y-auto no-scrollbar pb-24 px-4 pt-4">
+      <!-- 內容由 js/app.js 動態渲染 -->
+    </main>
+
+    <!-- 底部導覽列 (5個分頁) -->
+    <nav class="bg-white border-t border-slate-200 px-2 pt-1.5 pb-safe flex items-center justify-around shrink-0 z-20 shadow-[0_-4px_12px_rgba(0,0,0,0.03)]">
+      <button onclick="switchTab('dashboard')" id="nav-dashboard" class="nav-btn flex flex-col items-center justify-center w-16 py-1.5 rounded-xl transition">
+        <i data-lucide="layout-dashboard" class="w-5 h-5 mb-0.5"></i>
+        <span class="text-[11px] font-medium">總覽</span>
+      </button>
+      <button onclick="switchTab('inventory')" id="nav-inventory" class="nav-btn flex flex-col items-center justify-center w-16 py-1.5 rounded-xl transition">
+        <i data-lucide="boxes" class="w-5 h-5 mb-0.5"></i>
+        <span class="text-[11px] font-medium">庫存</span>
+      </button>
+      <button onclick="switchTab('sales')" id="nav-sales" class="nav-btn flex flex-col items-center justify-center w-16 py-1.5 rounded-xl transition relative">
+        <div class="w-11 h-11 -mt-6 rounded-full bg-line text-white flex items-center justify-center shadow-lg shadow-line/30 border-4 border-white mb-0.5">
+          <i data-lucide="scan-line" class="w-5 h-5"></i>
+        </div>
+        <span class="text-[11px] font-bold">銷貨</span>
+      </button>
+      <button onclick="switchTab('purchase')" id="nav-purchase" class="nav-btn flex flex-col items-center justify-center w-16 py-1.5 rounded-xl transition">
+        <i data-lucide="package-plus" class="w-5 h-5 mb-0.5"></i>
+        <span class="text-[11px] font-medium">進貨</span>
+      </button>
+      <button onclick="switchTab('logs')" id="nav-logs" class="nav-btn flex flex-col items-center justify-center w-16 py-1.5 rounded-xl transition">
+        <i data-lucide="history" class="w-5 h-5 mb-0.5"></i>
+        <span class="text-[11px] font-medium">紀錄</span>
+      </button>
+    </nav>
+
+    <!-- ==================== 互動彈窗與抽屜 ==================== -->
+
+    <!-- 1. 共用底部抽屜 (快速盤點 / 新增編輯品項 / 系統設定) -->
+    <div id="bottom-sheet" onclick="if(event.target === this) closeBottomSheet()" class="hidden absolute inset-0 z-40 bg-slate-900/60 backdrop-blur-[2px] flex items-end">
+      <div class="bg-white w-full rounded-t-3xl p-5 animate-slide-up shadow-2xl max-h-[88%] overflow-y-auto no-scrollbar">
+        <div class="w-12 h-1.5 bg-slate-200 rounded-full mx-auto mb-4"></div>
+        <div id="bottom-sheet-content"></div>
+      </div>
+    </div>
+
+    <!-- 2. 條碼掃描遮罩 (瀏覽器模擬模式) -->
+    <div id="scanner-overlay" class="hidden absolute inset-0 z-50 bg-slate-950/90 flex flex-col items-center justify-center p-6 text-white">
+      <div class="text-center mb-6">
+        <span class="inline-flex items-center gap-1.5 bg-line/20 text-line text-xs font-semibold px-3 py-1 rounded-full mb-2">
+          <i data-lucide="camera" class="w-3.5 h-3.5"></i> LINE LIFF 相機掃描中
+        </span>
+        <p class="text-sm text-slate-300">請將電池外箱或保固條碼對準框內</p>
+      </div>
+      <div class="w-64 h-44 border-2 border-line/70 rounded-2xl relative overflow-hidden bg-slate-900/50 shadow-[0_0_30px_rgba(6,199,85,0.2)]">
+        <div class="absolute top-0 left-0 w-6 h-6 border-t-4 border-l-4 border-line rounded-tl-lg"></div>
+        <div class="absolute top-0 right-0 w-6 h-6 border-t-4 border-r-4 border-line rounded-tr-lg"></div>
+        <div class="absolute bottom-0 left-0 w-6 h-6 border-b-4 border-l-4 border-line rounded-bl-lg"></div>
+        <div class="absolute bottom-0 right-0 w-6 h-6 border-b-4 border-r-4 border-line rounded-br-lg"></div>
+        <div class="absolute left-2 right-2 h-0.5 bg-line shadow-[0_0_12px_#06C755] animate-scan"></div>
+        <div class="h-full flex items-center justify-center opacity-30">
+          <i data-lucide="barcode" class="w-32 h-20"></i>
+        </div>
+      </div>
+      <p class="mt-6 text-xs text-slate-400 animate-pulse">正在辨識型號與製造批號...</p>
+    </div>
+
+    <!-- 3. LINE 電子保固卡 (Flex Message 預覽與實機分享) -->
+    <div id="warranty-modal" class="hidden absolute inset-0 z-50 bg-slate-900/75 backdrop-blur-xs flex items-center justify-center p-5">
+      <div class="w-full max-w-[340px] animate-fade-in">
+        <div class="flex items-center justify-between text-white mb-2 px-1">
+          <span class="text-xs font-medium flex items-center gap-1.5 text-line">
+            <i data-lucide="message-circle" class="w-4 h-4"></i> 電子保固憑證 (LINE Flex)
+          </span>
+          <button onclick="closeWarrantyModal()" class="text-slate-300 hover:text-white p-1" aria-label="關閉保固卡">
+            <i data-lucide="x" class="w-5 h-5"></i>
+          </button>
+        </div>
+        <div id="warranty-card-body" class="bg-white rounded-2xl overflow-hidden shadow-2xl border border-slate-200"></div>
+        <div class="grid grid-cols-2 gap-2.5 mt-4">
+          <button onclick="handleShareWarrantyCard()" class="py-3 bg-line hover:bg-lineDark text-white font-bold rounded-xl shadow-lg active:scale-[0.98] transition text-xs flex items-center justify-center gap-1.5">
+            <i data-lucide="share-2" class="w-4 h-4"></i> 發送給車主
+          </button>
+          <button onclick="closeWarrantyModal()" class="py-3 bg-white text-slateDark font-bold rounded-xl shadow-lg active:scale-[0.98] transition text-xs">
+            完成返回
+          </button>
+        </div>
+      </div>
+    </div>
+
+  </div>
+
+  <!-- 主應用程式模組 -->
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

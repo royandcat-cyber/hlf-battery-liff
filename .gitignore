@@ -1,0 +1,41 @@
+# 作業系統暫存檔
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 環境變數與機敏設定檔（禁止上傳至 GitHub）
+.env
+.env.*
+!.env.example
+
+# 本機金鑰與憑證檔
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+*credentials*.json
+*secret*.json
+service-account*.json
+firebase-adminsdk*.json
+
+# 資料庫備份檔與本地資料庫
+*.bak
+*.backup
+*.dump
+*.sql.bak
+*.sql.gz
+*.sqlite
+*.sqlite3
+*.db
+
+# 暫存檔、快取與執行紀錄
+*.log
+logs/
+*.tmp
+*.temp
+tmp/
+temp/
+.cache/
+node_modules/
