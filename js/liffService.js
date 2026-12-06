@@ -10,6 +10,11 @@ export const liffState = {
   errorMessage: '',
 };
 
+export function isMockModeEnabled() {
+  const params = new URLSearchParams(window.location.search);
+  return params.get('mock') === '1';
+}
+
 export function isLocalDevHost() {
   const h = window.location.hostname;
   return h === 'localhost' || h === '127.0.0.1';
@@ -19,16 +24,22 @@ export async function initLiff(liffId) {
   liffState.liffId = (liffId || '').trim();
   liffState.errorMessage = '';
 
-  // 本機預覽且未設定 LIFF ID 時，使用本機開發模式
+  // 僅限網址明確帶入 ?mock=1 時才進入純本機模擬測試模式
+  if (isMockModeEnabled()) {
+    liffState.initialized = true;
+    liffState.mode = 'browser_mock';
+    return liffState;
+  }
+
   if (!liffState.liffId) {
     liffState.initialized = true;
-    liffState.mode = isLocalDevHost() ? 'browser_mock' : 'not_configured';
+    liffState.mode = 'not_configured';
     return liffState;
   }
 
   if (typeof window.liff === 'undefined') {
     liffState.initialized = true;
-    liffState.mode = isLocalDevHost() ? 'browser_mock' : 'init_error';
+    liffState.mode = 'init_error';
     liffState.errorMessage = '無法載入 LINE LIFF SDK，請檢查網路連線';
     return liffState;
   }
@@ -47,14 +58,14 @@ export async function initLiff(liffId) {
       window.liff.login();
       liffState.mode = 'unauthenticated';
     } else {
-      // 外部瀏覽器未登入：正式環境進入鎖屏等待點擊登入，本機環境允許預覽
-      liffState.mode = isLocalDevHost() ? 'browser_mock' : 'unauthenticated';
+      // 外部瀏覽器未登入：正式環境一律進入鎖屏等待點擊登入
+      liffState.mode = 'unauthenticated';
     }
   } catch (err) {
     console.warn('[LIFF] init error:', err);
     liffState.initialized = true;
     liffState.errorMessage = err?.message || 'LIFF 初始化失敗，請確認 LIFF ID 與 Endpoint URL 設定是否正確';
-    liffState.mode = isLocalDevHost() ? 'browser_mock' : 'init_error';
+    liffState.mode = 'init_error';
   }
 
   return liffState;
@@ -83,6 +94,17 @@ export function closeLiffWindow() {
     return true;
   }
   return false;
+}
+
+export function getLiffIdToken() {
+  if (typeof window.liff !== 'undefined' && liffState.initialized && typeof window.liff.getIDToken === 'function') {
+    try {
+      return window.liff.getIDToken() || '';
+    } catch {
+      return '';
+    }
+  }
+  return '';
 }
 
 // 呼叫實機 LINE 條碼掃描 (scanCodeV2)，若不支援則回傳 null 讓上層走模擬掃描

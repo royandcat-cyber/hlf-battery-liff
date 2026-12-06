@@ -1,12 +1,10 @@
-// 合力發電池 LINE LIFF 進銷存系統 - 設定檔
-// 注意：Supabase publishable key 為公開前端金鑰，搭配資料庫 RLS 使用
+// 合力發電池 LINE LIFF 進銷存系統 - 公開設定檔
+// 注意：所有高權限金鑰與推播憑證皆僅存放於 Supabase Edge Function Secrets 環境變數
 
 export const DEFAULT_CONFIG = {
   supabaseUrl: 'https://srewaplmqapyakbxqcvd.supabase.co',
-  supabaseKey: 'sb_publishable_73cGEMhnXfEotEmWzEtD2w_tmwKucbP',
-  // 若已建立 LINE Developers LIFF App，可在此填入預設 LIFF ID，或在系統設定頁儲存於 Supabase
-  defaultLiffId: '',
-  defaultN8nWebhookUrl: 'https://n8n-xhdx-production-e9a02172.up.railway.app/webhook/hlf-inventory-event',
+  apiGatewayUrl: 'https://srewaplmqapyakbxqcvd.supabase.co/functions/v1/hlf-api-gateway',
+  defaultLiffId: '2013022266-F0sspwAg',
   storeName: '合力發電池',
   recycleOptions: {
     car_std: { label: '一般汽車舊電池', shortLabel: '一般汽車', discount: 300 },

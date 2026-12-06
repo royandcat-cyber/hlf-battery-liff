@@ -39,3 +39,6 @@ tmp/
 temp/
 .cache/
 node_modules/
+
+# 封存舊原型檔（不發佈至公開網站）
+_archived_prototypes/

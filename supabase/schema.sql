@@ -172,3 +172,6 @@ alter table public.hlf_security_audit_logs enable row level security;
 alter table public.hlf_security_audit_logs force row level security;
 revoke all on public.hlf_security_audit_logs from anon, authenticated, public;
 grant all on public.hlf_security_audit_logs to service_role;
+
+-- 補充：全表強制 RLS、hlf_inventory_logs 不可竄改防線、個資合規欄位、舊電池防重複綁定與單一交易 RPC
+-- 完整遷移腳本請見 supabase/migrations/001_security_rls_and_transactions.sql 與 002_pg_cron_low_stock_scheduler.sql

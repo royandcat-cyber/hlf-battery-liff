@@ -2,27 +2,30 @@
 import { DEFAULT_CONFIG } from './config.js';
 import {
   fetchStoreConfigOnly,
+  checkAuthWithBackend,
   fetchAllData,
+  setApiMockContext,
+  maskTaiwanPhone,
+  executeSaleTx,
+  submitBlindCountTx,
+  submitPurchaseTx,
+  completeRechargeTx,
+  submitB2bDeliveryTx,
   upsertBattery,
   archiveBattery,
-  updateBatteryFields,
-  insertLog,
-  insertWarranty,
   upsertSupplier,
   archiveSupplier,
   insertRecycleSettlement,
-  insertDeliveryReceipt,
   saveSetting,
   upsertStaff,
   submitAccessRequest,
   reviewStaffRequest,
   deactivateStaff,
-  findStaffByLineUserId,
-  fetchCeoLineUserIds,
+  testLineNotification,
 } from './supabaseClient.js';
 import {
   liffState,
-  isLocalDevHost,
+  isMockModeEnabled,
   initLiff,
   triggerLineLogin,
   logoutLine,
@@ -31,7 +34,6 @@ import {
   shareWarrantyCard,
   shareDeliveryReceiptCard,
 } from './liffService.js';
-import { triggerN8nEvent } from './n8nService.js';
 import {
   exportInventoryCsv,
   exportSalesProfitCsv,
@@ -56,10 +58,11 @@ const state = {
   logFilter: '全部',
   // 當前登入者
   currentUser: {
-    lineUserId: 'Uc8f292c3637e38ba199c9a7405dbf88f',
+    lineUserId: 'MOCK_CEO_001',
     displayName: '合力發執行長',
-    role: 'ceo', // 'ceo' | 'manager' | 'technician'
+    role: 'ceo', // 'ceo' | 'manager' | 'technician' | 'partner'
     title: '執行長 (CEO)',
+    partnerCompanyName: '',
     pictureUrl: '',
   },
   authGate: {
@@ -81,7 +84,6 @@ const state = {
   storeConfig: {
     storeName: DEFAULT_CONFIG.storeName,
     liffId: DEFAULT_CONFIG.defaultLiffId,
-    n8nWebhookUrl: DEFAULT_CONFIG.defaultN8nWebhookUrl,
     lineNotifyTargetId: '',
   },
   // 銷貨表單
@@ -93,6 +95,10 @@ const state = {
     warrantyMonths: 12,
     hasRecycle: true,
     recycleType: 'car_std',
+    recycleQty: 1,
+    customDiscount: '',
+    oldBatterySerial: '',
+    privacyAck: false,
   },
   // 進貨表單
   purchaseForm: {
@@ -101,6 +107,7 @@ const state = {
     qty: 10,
     unitCost: 0,
     batch: getCurrentWeekBatch(),
+    reason: '',
   },
   // 清運結算表單
   settlementForm: {
@@ -147,6 +154,15 @@ function isCeo() {
 
 function isManager() {
   return state.currentUser.role === 'ceo' || state.currentUser.role === 'manager';
+}
+
+function isPartner() {
+  return state.currentUser.role === 'partner';
+}
+
+function formatWarrantyPhone(phone) {
+  if (!phone) return '';
+  return isManager() ? phone : maskTaiwanPhone(phone);
 }
 
 function getRoleMeta(role) {
@@ -335,7 +351,7 @@ function renderAuthGate() {
   if (!body) return;
 
   const { view, profile, staffRecord, errorText } = state.authGate;
-  const isLocal = isLocalDevHost();
+  const isMock = isMockModeEnabled();
 
   const brandHeader = `
     <div class="text-center mb-6">
@@ -371,8 +387,8 @@ function renderAuthGate() {
           使用 LINE 帳號登入
         </button>
         ${
-          isLocal
-            ? `<button onclick="exitLockScreenDemo()" class="w-full py-2.5 bg-slate-700 hover:bg-slate-600 text-slate-200 font-bold rounded-xl text-xs">返回本機預覽模式 (僅 localhost)</button>`
+          isMock
+            ? `<button onclick="exitLockScreenDemo()" class="w-full py-2.5 bg-slate-700 hover:bg-slate-600 text-slate-200 font-bold rounded-xl text-xs">返回模擬預覽模式 (?mock=1)</button>`
             : ''
         }
       </div>
@@ -431,7 +447,7 @@ function renderAuthGate() {
 
         <div class="flex gap-2">
           ${
-            !isLocal
+            !isMock
               ? `<button onclick="logoutLine()" class="flex-1 py-2 bg-slate-700 text-slate-300 font-bold rounded-xl text-xs">登出切換帳號</button>`
               : `<button onclick="exitLockScreenDemo()" class="flex-1 py-2 bg-slate-700 text-slate-300 font-bold rounded-xl text-xs">返回執行長預覽</button>`
           }
@@ -458,8 +474,8 @@ function renderAuthGate() {
         </div>
         <button onclick="recheckAuthStatus()" class="w-full py-3 bg-line hover:bg-lineDark text-white font-bold rounded-xl text-xs">重新檢查審核狀態</button>
         ${
-          isLocal
-            ? `<button onclick="exitLockScreenDemo()" class="w-full py-2.5 bg-slate-700 text-slate-200 font-bold rounded-xl text-xs">返回執行長畫面立即審核 (本機測試)</button>`
+          isMock
+            ? `<button onclick="exitLockScreenDemo()" class="w-full py-2.5 bg-slate-700 text-slate-200 font-bold rounded-xl text-xs">返回執行長畫面立即審核 (模擬測試)</button>`
             : `<button onclick="logoutLine()" class="w-full py-2.5 bg-slate-700 text-slate-300 font-bold rounded-xl text-xs">登出切換帳號</button>`
         }
       </div>
@@ -507,35 +523,11 @@ async function handleSubmitAccessRequest() {
 
   try {
     const rec = await submitAccessRequest({
-      lineUserId: p.userId,
       displayName,
-      lineDisplayName: p.displayName || displayName,
-      pictureUrl: p.pictureUrl || '',
       appliedNote,
     });
 
-    // 即時透過 n8n 推播通知所有執行長審核
-    const ceoIds = await fetchCeoLineUserIds();
-    const targetIds = new Set(ceoIds);
-    if (state.storeConfig.lineNotifyTargetId) {
-      targetIds.add(state.storeConfig.lineNotifyTargetId);
-    }
-    const appUrl = window.location.origin + window.location.pathname;
-    targetIds.forEach((targetId) => {
-      triggerN8nEvent(state.storeConfig.n8nWebhookUrl, {
-        eventType: 'staff_access_request',
-        lineTargetId: targetId,
-        applicantName: displayName,
-        lineDisplayName: p.displayName || displayName,
-        applicantLineUserId: p.userId,
-        staffId: rec?.id || '',
-        appliedNote: appliedNote || '無',
-        appliedAt: rec?.created_at || new Date().toISOString(),
-        message: `🔐【合力發新員工權限申請】\n申請人：${displayName}\nLINE 暱稱：${p.displayName || '-'}\n備註：${appliedNote || '無'}\n\n備用網頁審核入口：\n${appUrl}`,
-      });
-    });
-
-    showToast('已送出開通申請並通知執行長！', 'success');
+    showToast('已送出開通申請並透過 LINE 互動卡片通知執行長一鍵審核！', 'success');
     showAuthGate('pending', { profile: p, staffRecord: rec });
   } catch (err) {
     showToast(`送出申請失敗：${err.message}`, 'error');
@@ -543,27 +535,23 @@ async function handleSubmitAccessRequest() {
 }
 
 async function recheckAuthStatus() {
-  const userId = state.authGate.profile?.userId;
-  if (!userId) {
-    window.location.reload();
-    return;
-  }
-  const matched = await findStaffByLineUserId(userId);
-  if (matched && matched.status === 'approved') {
-    state.currentUser = {
-      lineUserId: matched.line_user_id,
-      displayName: matched.display_name,
-      role: matched.role,
-      title: matched.title,
-      pictureUrl: state.authGate.profile?.pictureUrl || '',
-    };
-    hideAuthGate();
-    await loadData(false);
-    showToast(`審核已通過！歡迎進入系統，${state.currentUser.displayName}`, 'success');
-  } else if (matched && matched.status === 'rejected') {
-    showAuthGate('rejected', { profile: state.authGate.profile, staffRecord: matched });
-  } else {
-    showToast('目前仍在等待執行長審核中', 'info');
+  try {
+    const authRes = await checkAuthWithBackend();
+    if (authRes?.authorized && authRes.user) {
+      state.currentUser = authRes.user;
+      if (isPartner()) state.currentTab = 'logs';
+      hideAuthGate();
+      await loadData(false);
+      showToast(`審核已通過！歡迎進入系統，${state.currentUser.displayName}`, 'success');
+    } else {
+      showToast('目前仍在等待執行長審核中', 'info');
+    }
+  } catch (err) {
+    if (err?.data?.status === 'rejected') {
+      showAuthGate('rejected', { profile: state.authGate.profile, staffRecord: err?.data?.staffRecord });
+    } else {
+      showToast('目前仍在等待執行長審核中', 'info');
+    }
   }
 }
 
@@ -592,49 +580,62 @@ async function bootstrap() {
   updateNavUI();
   showAuthGate('loading');
 
+  const urlParams = new URLSearchParams(window.location.search);
+  const mockRoleParam = (urlParams.get('role') || '').toLowerCase();
+
+  // 1. 僅限網址明確帶入 ?mock=1 才進入純本機模擬測試模式（零真實資料庫或後端請求）
+  if (isMockModeEnabled()) {
+    await initLiff(DEFAULT_CONFIG.defaultLiffId);
+    if (mockRoleParam === 'unauth') {
+      showAuthGate('login');
+      return;
+    }
+    if (['ceo', 'manager', 'technician', 'partner'].includes(mockRoleParam)) {
+      applyDemoRoleState(mockRoleParam);
+    } else {
+      setApiMockContext(state.currentUser);
+    }
+    hideAuthGate();
+    await loadData(false);
+    return;
+  }
+
   try {
-    // 1. 驗證前只讀取公開 store_config（不預載任何庫存或銷貨資料）
+    // 2. 正式環境：驗證前只讀取公開 store_config（不預載任何庫存或銷貨資料）
     state.storeConfig = await fetchStoreConfigOnly();
   } catch (err) {
     console.warn('[Auth] fetchStoreConfigOnly failed:', err);
   }
 
-  // 2. 初始化 LINE LIFF
+  // 3. 初始化 LINE LIFF
   const liffId = state.storeConfig.liffId || DEFAULT_CONFIG.defaultLiffId;
   await initLiff(liffId);
 
-  // 3. 嚴格身分閘門判斷
+  // 4. 嚴格身分閘門判斷
   if (liffState.mode === 'liff_live' && liffState.profile) {
-    const matched = await findStaffByLineUserId(liffState.profile.userId);
-    if (matched && matched.status === 'approved') {
-      state.currentUser = {
-        lineUserId: matched.line_user_id,
-        displayName: matched.display_name,
-        role: matched.role,
-        title: matched.title,
-        pictureUrl: liffState.profile.pictureUrl || '',
-      };
-      hideAuthGate();
-      await loadData(false);
-      showToast(`歡迎回來，${state.currentUser.displayName}`, 'info');
+    try {
+      const authRes = await checkAuthWithBackend();
+      if (authRes?.authorized && authRes.user) {
+        state.currentUser = authRes.user;
+        if (isPartner()) state.currentTab = 'logs';
+        hideAuthGate();
+        await loadData(false);
+        showToast(`歡迎回來，${state.currentUser.displayName}`, 'info');
+        return;
+      }
+    } catch (err) {
+      const st = err?.data?.status;
+      if (st === 'pending') {
+        showAuthGate('pending', { profile: liffState.profile, staffRecord: err?.data?.staffRecord });
+        return;
+      }
+      if (st === 'rejected') {
+        showAuthGate('rejected', { profile: liffState.profile, staffRecord: err?.data?.staffRecord });
+        return;
+      }
+      showAuthGate('apply', { profile: liffState.profile });
       return;
     }
-    if (matched && matched.status === 'pending') {
-      showAuthGate('pending', { profile: liffState.profile, staffRecord: matched });
-      return;
-    }
-    if (matched && matched.status === 'rejected') {
-      showAuthGate('rejected', { profile: liffState.profile, staffRecord: matched });
-      return;
-    }
-    // 查無白名單紀錄 → 顯示自助申請表單
-    showAuthGate('apply', { profile: liffState.profile });
-    return;
-  }
-
-  if (liffState.mode === 'unauthenticated') {
-    showAuthGate('login');
-    return;
   }
 
   if (liffState.mode === 'not_configured' || liffState.mode === 'init_error') {
@@ -642,9 +643,7 @@ async function bootstrap() {
     return;
   }
 
-  // 4. 僅本機 localhost 開發環境放行進入預覽模式（預設以執行長身分）
-  hideAuthGate();
-  await loadData(false);
+  showAuthGate('login');
 }
 
 // ==================== 頂部列與導覽列 ====================
@@ -691,6 +690,13 @@ function updateHeaderUI() {
 }
 
 function switchTab(tabName) {
+  if (isPartner() && tabName !== 'logs') {
+    showToast('⛔ 合作廠商權限僅可檢視專屬送貨簽收單，無法存取門市進銷存', 'error');
+    state.currentTab = 'logs';
+    updateNavUI();
+    renderCurrentTab();
+    return;
+  }
   state.currentTab = tabName;
   updateNavUI();
   renderCurrentTab();
@@ -700,9 +706,15 @@ function switchTab(tabName) {
 
 function updateNavUI() {
   const tabs = ['dashboard', 'inventory', 'sales', 'purchase', 'logs'];
+  const partnerMode = isPartner();
   tabs.forEach((t) => {
     const btn = document.getElementById(`nav-${t}`);
     if (!btn) return;
+    if (partnerMode && t !== 'logs') {
+      btn.classList.add('hidden');
+      return;
+    }
+    btn.classList.remove('hidden');
     if (t === 'sales') {
       btn.className = `nav-btn flex flex-col items-center justify-center w-16 py-1.5 rounded-xl transition relative ${
         state.currentTab === 'sales' ? 'text-line' : 'text-slate-500'
@@ -715,6 +727,49 @@ function updateNavUI() {
   });
 }
 
+function renderPartnerPortal() {
+  const ownList = state.deliveryReceipts || [];
+  return `
+    <div class="bg-blue-50 border border-blue-200 rounded-2xl p-4 mb-4">
+      <div class="flex items-center gap-2 text-blue-900 font-bold text-sm">
+        <i data-lucide="handshake" class="w-4 h-4 text-blue-600"></i>
+        合作廠商專屬入口（${escapeHtml(state.currentUser.partnerCompanyName || state.currentUser.displayName)}）
+      </div>
+      <p class="text-[11px] text-blue-700 mt-1">
+        為確保資料安全，合作廠商僅可檢視與貴司相關之 B2B 送貨簽收單；門市庫存、進貨成本、毛利及其他客戶保固皆已全面隔離隱藏。
+      </p>
+    </div>
+
+    <div class="space-y-2.5">
+      ${
+        ownList.length === 0
+          ? `<div class="bg-white rounded-2xl p-8 text-center text-xs text-slate-400 border border-slate-200">目前尚無專屬送貨簽收紀錄</div>`
+          : ownList
+              .map(
+                (r) => `
+              <div onclick="openDeliveryReceiptById('${r.id}')" class="bg-white p-3.5 rounded-2xl border border-slate-200/80 shadow-sm cursor-pointer active:scale-[0.99] transition">
+                <div class="flex items-center justify-between mb-1">
+                  <span class="text-[11px] font-mono font-bold text-slate-400">${escapeHtml(r.receipt_no)}</span>
+                  <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-800">${escapeHtml(r.payment_method)}</span>
+                </div>
+                <div class="flex items-center justify-between">
+                  <div>
+                    <div class="text-sm font-bold text-slateDark">${escapeHtml(r.customer_name)}</div>
+                    <div class="text-xs text-slate-500 mt-0.5">共 ${r.total_qty} 顆 · 簽收人 ${escapeHtml(r.signed_by || '-')}</div>
+                  </div>
+                  <div class="text-right">
+                    <div class="text-sm font-bold text-line">${formatCurrency(r.total_amount)}</div>
+                    <div class="text-[10px] text-slate-400">${formatRelativeTime(r.signed_at || r.created_at)}</div>
+                  </div>
+                </div>
+              </div>`
+              )
+              .join('')
+      }
+    </div>
+  `;
+}
+
 function renderCurrentTab() {
   const main = document.getElementById('main-content');
   if (!main) return;
@@ -725,9 +780,17 @@ function renderCurrentTab() {
         <div class="w-10 h-10 rounded-2xl bg-line/10 text-line flex items-center justify-center animate-pulse">
           <i data-lucide="battery-charging" class="w-6 h-6"></i>
         </div>
-        <p class="text-xs font-medium">正在連線 Supabase 同步合力發庫存資料...</p>
+        <p class="text-xs font-medium">正在同步合力發系統資料...</p>
       </div>
     `;
+    window.lucide?.createIcons();
+    return;
+  }
+
+  if (isPartner()) {
+    state.currentTab = 'logs';
+    updateNavUI();
+    main.innerHTML = renderPartnerPortal();
     window.lucide?.createIcons();
     return;
   }
@@ -1305,11 +1368,17 @@ function renderSales() {
   }
 
   const subtotal = selectedBat.price * state.salesForm.qty;
+  const recycleQty = state.salesForm.hasRecycle
+    ? Math.min(state.salesForm.qty, Math.max(0, Number(state.salesForm.recycleQty ?? state.salesForm.qty)))
+    : 0;
+  const stdUnitDiscount = DEFAULT_CONFIG.recycleOptions[state.salesForm.recycleType].discount;
   const discount = state.salesForm.hasRecycle
-    ? DEFAULT_CONFIG.recycleOptions[state.salesForm.recycleType].discount
+    ? (state.salesForm.customDiscount !== '' && state.salesForm.customDiscount !== null
+        ? Math.max(0, Number(state.salesForm.customDiscount))
+        : stdUnitDiscount * recycleQty)
     : 0;
   const finalTotal = Math.max(0, subtotal - discount);
-  const estProfit = finalTotal - selectedBat.cost * state.salesForm.qty;
+  const estProfit = isManager() ? finalTotal - Number(selectedBat.cost || 0) * state.salesForm.qty : 0;
 
   return `
     <!-- LINE 條碼掃描按鈕 -->
@@ -1380,7 +1449,7 @@ function renderSales() {
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-2">
             <i data-lucide="recycle" class="w-4 h-4 ${state.salesForm.hasRecycle ? 'text-line' : 'text-slate-400'}"></i>
-            <span class="text-xs font-bold text-slateDark">舊電池回收折抵 (暫存自動 +1)</span>
+            <span class="text-xs font-bold text-slateDark">舊電池回收折抵 (暫存自動 +${recycleQty})</span>
           </div>
           <button type="button" onclick="updateSalesField('hasRecycle', !state.salesForm.hasRecycle)" class="w-11 h-6 rounded-full transition-colors p-0.5 ${state.salesForm.hasRecycle ? 'bg-line' : 'bg-slate-300'}" aria-label="切換舊電池回收">
             <div class="w-5 h-5 rounded-full bg-white shadow transform transition-transform ${state.salesForm.hasRecycle ? 'translate-x-5' : 'translate-x-0'}"></div>
@@ -1389,27 +1458,55 @@ function renderSales() {
 
         ${
           state.salesForm.hasRecycle
-            ? `<div class="mt-3 pt-3 border-t border-line/20">
-                <label class="block text-[11px] font-medium text-slate-600 mb-1.5">回收舊品規格與折抵金額</label>
-                <div class="grid grid-cols-3 gap-1.5">
-                  ${Object.entries(DEFAULT_CONFIG.recycleOptions)
-                    .map(
-                      ([key, opt]) => `
-                    <button type="button" onclick="updateSalesField('recycleType', '${key}')" class="p-2 rounded-lg text-center border text-[11px] transition ${
-                        state.salesForm.recycleType === key
-                          ? 'bg-line text-white border-line font-bold'
-                          : 'bg-white text-slate-600 border-slate-200'
-                      }">
-                      <div class="truncate">${escapeHtml(opt.shortLabel)}</div>
-                      <div class="font-bold">-${formatCurrency(opt.discount)}</div>
-                    </button>`
-                    )
-                    .join('')}
+            ? `<div class="mt-3 pt-3 border-t border-line/20 space-y-2.5">
+                <div>
+                  <label class="block text-[11px] font-medium text-slate-600 mb-1.5">回收舊品規格與單顆折抵</label>
+                  <div class="grid grid-cols-3 gap-1.5">
+                    ${Object.entries(DEFAULT_CONFIG.recycleOptions)
+                      .map(
+                        ([key, opt]) => `
+                      <button type="button" onclick="updateSalesField('recycleType', '${key}')" class="p-2 rounded-lg text-center border text-[11px] transition ${
+                          state.salesForm.recycleType === key
+                            ? 'bg-line text-white border-line font-bold'
+                            : 'bg-white text-slate-600 border-slate-200'
+                        }">
+                        <div class="truncate">${escapeHtml(opt.shortLabel)}</div>
+                        <div class="font-bold">-${formatCurrency(opt.discount)}</div>
+                      </button>`
+                      )
+                      .join('')}
+                  </div>
+                </div>
+                <div class="grid grid-cols-2 gap-2">
+                  <div>
+                    <label class="block text-[11px] font-bold text-slate-600 mb-1">實際回收舊電池顆數 (上限 ${state.salesForm.qty})</label>
+                    <div class="flex items-center border border-slate-200 rounded-lg bg-white overflow-hidden">
+                      <button type="button" onclick="updateSalesField('recycleQty', Math.max(0, ${recycleQty} - 1))" class="px-2.5 py-1.5 text-slate-600 font-bold">-</button>
+                      <input id="sales-recycle-qty" type="number" readonly value="${recycleQty}" class="w-full text-center text-xs font-bold text-slateDark bg-transparent">
+                      <button type="button" onclick="updateSalesField('recycleQty', Math.min(${state.salesForm.qty}, ${recycleQty} + 1))" class="px-2.5 py-1.5 text-slate-600 font-bold">+</button>
+                    </div>
+                  </div>
+                  <div>
+                    <label class="block text-[11px] font-bold text-slate-600 mb-1">折抵金額 ($)</label>
+                    <input id="sales-custom-discount" type="number" min="0" value="${state.salesForm.customDiscount !== '' ? state.salesForm.customDiscount : stdUnitDiscount * recycleQty}" oninput="state.salesForm.customDiscount = this.value" class="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs font-bold text-slateDark">
+                  </div>
+                </div>
+                <div>
+                  <label class="block text-[11px] font-bold text-slate-600 mb-1">舊電池防偽識別碼／外殼條碼 (選填，防重複折抵)</label>
+                  <input id="sales-old-battery-serial" type="text" value="${escapeHtml(state.salesForm.oldBatterySerial || '')}" oninput="state.salesForm.oldBatterySerial = this.value" placeholder="例：OLD-BAT-2026-001（重複綁定將自動熔斷）" class="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slateDark">
                 </div>
               </div>`
             : ''
         }
       </div>
+
+      <!-- 台灣《個資法》告知聲明 -->
+      <label class="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50/70 border border-amber-200 cursor-pointer">
+        <input id="sales-privacy-ack" type="checkbox" ${state.salesForm.privacyAck ? 'checked' : ''} onchange="state.salesForm.privacyAck = this.checked" class="mt-0.5 w-4 h-4 accent-line rounded shrink-0">
+        <span class="text-[11px] text-amber-900 leading-relaxed">
+          <strong>台灣《個資法》告知聲明（必勾選）</strong>：已向車主說明本筆車牌／姓名／電話僅供合力發電池「電子保固憑證查詢與售後健檢服務」使用，未經同意絕不提供第三方。
+        </span>
+      </label>
 
       <!-- 結帳金額明細 -->
       <div class="bg-slate-50 p-3.5 rounded-xl space-y-1.5 text-xs">
@@ -1507,7 +1604,12 @@ function renderPurchase() {
       <div>
         <label class="block text-xs font-bold text-slate-600 mb-1.5">製造批號 / 週期 (例：${getCurrentWeekBatch()})</label>
         <input type="text" value="${escapeHtml(state.purchaseForm.batch)}" oninput="state.purchaseForm.batch = this.value" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm font-mono font-bold text-slateDark focus:outline-none focus:border-line">
-        <p class="text-[11px] text-slate-400 mt-1">※ 新批號入庫將自動重置該品項庫齡與補電預警</p>
+        <p class="text-[11px] text-amber-700 mt-1">※ 若該品項原標記「庫齡 >90 天需補電」，新批號入庫仍會保留舊庫存補電提醒，直到人工點選完成補電。</p>
+      </div>
+
+      <div>
+        <label class="block text-xs font-bold text-slate-600 mb-1.5">進價變動／漲價說明（漲幅 > 5% 時必填並通報執行長）</label>
+        <input id="purchase-reason-input" type="text" value="${escapeHtml(state.purchaseForm.reason || '')}" oninput="state.purchaseForm.reason = this.value" placeholder="如：原廠鉛價調漲、急單調貨" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs focus:outline-none focus:border-line">
       </div>
 
       ${
@@ -1772,6 +1874,7 @@ function renderWarrantyLookup() {
                       <div>
                         <div class="text-sm font-bold text-slateDark">${escapeHtml(w.customer_name)}</div>
                         <div class="text-xs text-slate-500 mt-0.5">${escapeHtml(w.brand)} ${escapeHtml(w.model)} · 批號 ${escapeHtml(w.batch || '-')}</div>
+                        ${w.phone ? `<div class="text-[11px] font-mono text-slate-400 mt-0.5">電話：${escapeHtml(formatWarrantyPhone(w.phone))}</div>` : ''}
                       </div>
                       <div class="text-right">
                         <div class="text-xs font-bold text-line">至 ${escapeHtml(w.expires_at)}</div>
@@ -1835,9 +1938,9 @@ function renderRecycleAndReports() {
           <i data-lucide="bar-chart-3" class="w-4 h-4 text-sky-600"></i>
           ${isManager() ? '銷貨毛利表' : '銷貨明細表'}
         </button>
-        <button onclick="handleExport('warranties')" class="py-2.5 px-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl text-[11px] font-bold text-slateDark flex flex-col items-center gap-1 active:scale-95 transition">
-          <i data-lucide="shield-check" class="w-4 h-4 text-amber-600"></i>
-          保固名冊
+        <button onclick="handleExport('warranties')" class="py-2.5 px-2 ${isManager() ? 'bg-slate-50 hover:bg-slate-100 border-slate-200 text-slateDark' : 'bg-slate-100 border-slate-200 text-slate-400 opacity-70'} border rounded-xl text-[11px] font-bold flex flex-col items-center gap-1 active:scale-95 transition">
+          <i data-lucide="${isManager() ? 'shield-check' : 'lock'}" class="w-4 h-4 ${isManager() ? 'text-amber-600' : 'text-slate-400'}"></i>
+          ${isManager() ? '保固名冊' : '保固(限主管)'}
         </button>
       </div>
     </div>
@@ -1976,26 +2079,8 @@ async function completeRecharge(batteryId) {
   const bat = state.batteries.find((b) => b.id === batteryId);
   if (!bat) return;
   try {
-    await updateBatteryFields(bat.id, {
-      needs_charge: false,
-      age_days: 0,
-      last_recharged_at: new Date().toISOString(),
-    });
-    await insertLog({
-      battery_id: bat.id,
-      model: bat.model,
-      brand: bat.brand,
-      log_type: 'adjust',
-      qty_change: 0,
-      unit_price: bat.price,
-      unit_cost: bat.cost,
-      amount: 0,
-      profit: 0,
-      note: `完成庫齡補電與電壓檢測 (批號 ${bat.batch} · 12.7V 正常)`,
-      operator_name: state.currentUser.displayName,
-      operator_role: state.currentUser.role,
-    });
-    showToast(`${bat.model} 已完成補電並寫入雲端！`, 'success');
+    await completeRechargeTx(bat.id);
+    showToast(`${bat.model} 已人工完成補電維護，解除庫齡補電提醒！`, 'success');
     await loadData(true);
   } catch (err) {
     showToast(`補電更新失敗：${err.message}`, 'error');
@@ -2042,6 +2127,7 @@ function openStocktakeSheet(batteryId) {
   const bat = state.batteries.find((b) => b.id === batteryId);
   if (!bat) return;
   state.activeStocktakeId = batteryId;
+  const blindMode = !isManager();
 
   const content = document.getElementById('bottom-sheet-content');
   content.innerHTML = `
@@ -2057,26 +2143,35 @@ function openStocktakeSheet(batteryId) {
     </div>
 
     <div class="bg-slate-50 p-4 rounded-2xl border border-slate-200 mb-4">
-      <div class="text-xs font-bold text-slateDark mb-3 flex items-center gap-1.5">
-        <i data-lucide="clipboard-check" class="w-4 h-4 text-line"></i> 快速盤點調整
+      <div class="text-xs font-bold text-slateDark mb-3 flex items-center justify-between">
+        <span class="flex items-center gap-1.5"><i data-lucide="clipboard-check" class="w-4 h-4 text-line"></i> ${blindMode ? '盲盤盤點模式（防抄帳）' : '快速盤點調整'}</span>
+        ${blindMode ? '<span class="text-[10px] bg-amber-100 text-amber-800 px-2 py-0.5 rounded font-bold">帳面庫存已隱藏</span>' : ''}
       </div>
-      <div class="grid grid-cols-2 gap-3 mb-3">
-        <div class="bg-white p-2.5 rounded-xl border border-slate-200 text-center">
-          <div class="text-[10px] text-slate-400">帳面庫存</div>
-          <div class="text-lg font-bold text-slateDark">${bat.stock} 顆</div>
-        </div>
+      <div class="grid ${blindMode ? 'grid-cols-1' : 'grid-cols-2'} gap-3 mb-3">
+        ${
+          blindMode
+            ? ''
+            : `<div class="bg-white p-2.5 rounded-xl border border-slate-200 text-center">
+                <div class="text-[10px] text-slate-400">帳面庫存</div>
+                <div class="text-lg font-bold text-slateDark">${bat.stock} 顆</div>
+              </div>`
+        }
         <div class="bg-white p-2.5 rounded-xl border border-line text-center">
-          <div class="text-[10px] text-line font-bold">實際盤點數量</div>
-          <input id="stocktake-actual-input" type="number" min="0" value="${bat.stock}" oninput="updateStocktakeDiff(${bat.stock})" class="w-full text-center text-lg font-bold text-slateDark focus:outline-none">
+          <div class="text-[10px] text-line font-bold">現場實際盤點數量（顆）</div>
+          <input id="stocktake-actual-input" type="number" min="0" value="${blindMode ? '' : bat.stock}" placeholder="請實際清點後輸入顆數" ${blindMode ? '' : `oninput="updateStocktakeDiff(${bat.stock})"`} class="w-full text-center text-lg font-bold text-slateDark focus:outline-none">
         </div>
       </div>
-      <div id="stocktake-diff-label" class="text-center text-xs font-bold text-slate-500 mb-3">盤點差異：0 顆 (帳實相符)</div>
-      <input id="stocktake-reason" type="text" placeholder="備註原因 (例：門市抽盤、瑕疵品退回)" class="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs focus:outline-none focus:border-line">
+      ${
+        blindMode
+          ? `<div class="text-center text-[11px] text-amber-700 font-medium mb-3">※ 盲盤送出後由後端核對差異；若盤損超過 3% 須填寫原因並自動通報執行長熔斷審核。</div>`
+          : `<div id="stocktake-diff-label" class="text-center text-xs font-bold text-slate-500 mb-3">盤點差異：0 顆 (帳實相符)</div>`
+      }
+      <input id="stocktake-reason" type="text" placeholder="盤點原因／異常說明（盤損 > 3% 必填）" class="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs focus:outline-none focus:border-line">
     </div>
 
     <div class="grid grid-cols-2 gap-2.5">
       <button onclick="closeBottomSheet()" class="py-3 bg-slate-100 text-slate-600 font-bold rounded-xl text-xs">取消</button>
-      <button onclick="submitStocktake()" class="py-3 bg-slateDark text-white font-bold rounded-xl text-xs shadow-md active:scale-95 transition">確認寫入盤點</button>
+      <button onclick="submitStocktake()" class="py-3 bg-slateDark text-white font-bold rounded-xl text-xs shadow-md active:scale-95 transition">送出盲盤核對</button>
     </div>
   `;
   document.getElementById('bottom-sheet').classList.remove('hidden');
@@ -2087,6 +2182,7 @@ function updateStocktakeDiff(bookStock) {
   const actual = Number(document.getElementById('stocktake-actual-input').value);
   const diff = actual - bookStock;
   const label = document.getElementById('stocktake-diff-label');
+  if (!label) return;
   if (diff === 0) {
     label.className = 'text-center text-xs font-bold text-slate-500 mb-3';
     label.textContent = '盤點差異：0 顆 (帳實相符)';
@@ -2102,37 +2198,25 @@ function updateStocktakeDiff(bookStock) {
 async function submitStocktake() {
   const bat = state.batteries.find((b) => b.id === state.activeStocktakeId);
   if (!bat) return;
-  const actual = Math.max(0, Number(document.getElementById('stocktake-actual-input').value));
-  const reason = document.getElementById('stocktake-reason').value.trim() || '門市日常盤點調整';
-  const diff = actual - bat.stock;
-
-  if (diff === 0) {
-    showToast('帳實相符，無需異動庫存', 'info');
-    closeBottomSheet();
+  const rawVal = document.getElementById('stocktake-actual-input').value;
+  if (rawVal === '') {
+    showToast('請輸入現場實際清點顆數', 'error');
     return;
   }
+  const actual = Math.max(0, Number(rawVal));
+  const reason = document.getElementById('stocktake-reason').value.trim();
 
   try {
-    await updateBatteryFields(bat.id, { stock: actual });
-    await insertLog({
+    const res = await submitBlindCountTx({
       battery_id: bat.id,
-      model: bat.model,
-      brand: bat.brand,
-      log_type: 'adjust',
-      qty_change: diff,
-      unit_price: bat.price,
-      unit_cost: bat.cost,
-      amount: 0,
-      profit: 0,
-      note: `${diff > 0 ? '盤盈' : '盤虧'}：${reason}`,
-      operator_name: state.currentUser.displayName,
-      operator_role: state.currentUser.role,
+      counted_stock: actual,
+      reason,
     });
     closeBottomSheet();
-    showToast(`${bat.model} 盤點完成 (${diff > 0 ? '+' : ''}${diff} 顆)`, 'success');
+    showToast(`${bat.model} 盲盤核對完成${res?.diff ? ` (${res.diff > 0 ? '+' : ''}${res.diff} 顆)` : ''}`, 'success');
     await loadData(true);
   } catch (err) {
-    showToast(`盤點寫入失敗：${err.message}`, 'error');
+    showToast(`🚨 ${err.message}`, 'error');
   }
 }
 
@@ -2285,7 +2369,21 @@ async function handleArchiveBattery(id) {
 // ==================== 銷貨、掃碼與電子保固卡 ====================
 function updateSalesField(field, value) {
   state.salesForm[field] = value;
-  if (field === 'batteryId') state.salesForm.qty = 1;
+  if (field === 'batteryId') {
+    state.salesForm.qty = 1;
+    state.salesForm.recycleQty = 1;
+    state.salesForm.customDiscount = '';
+  }
+  if (field === 'qty') {
+    state.salesForm.recycleQty = Math.min(value, Math.max(0, Number(state.salesForm.recycleQty ?? value)));
+    if (state.salesForm.hasRecycle && state.salesForm.recycleQty === 0) {
+      state.salesForm.recycleQty = value;
+    }
+    state.salesForm.customDiscount = '';
+  }
+  if (field === 'recycleType' || field === 'recycleQty' || field === 'hasRecycle') {
+    state.salesForm.customDiscount = '';
+  }
   renderCurrentTab();
 }
 
@@ -2340,107 +2438,55 @@ async function submitSale() {
     showToast(`庫存不足！${bat.model} 僅剩 ${bat.stock} 顆`, 'error');
     return;
   }
+  if (!state.salesForm.privacyAck) {
+    showToast('請先勾選「台灣《個資法》告知聲明」後再送出開立保固卡', 'error');
+    return;
+  }
 
   const customerName = state.salesForm.customer.trim() || '現場零售車主';
   const phone = state.salesForm.phone.trim();
-  const subtotal = bat.price * state.salesForm.qty;
-  const discount = state.salesForm.hasRecycle
-    ? DEFAULT_CONFIG.recycleOptions[state.salesForm.recycleType].discount
+  const recycleType = state.salesForm.hasRecycle ? state.salesForm.recycleType : 'none';
+  const recycleQty = state.salesForm.hasRecycle
+    ? Math.min(state.salesForm.qty, Math.max(0, Number(state.salesForm.recycleQty ?? state.salesForm.qty)))
     : 0;
-  const finalTotal = Math.max(0, subtotal - discount);
-  const profit = finalTotal - bat.cost * state.salesForm.qty;
-  const newStock = bat.stock - state.salesForm.qty;
+  const stdUnitDisc = state.salesForm.hasRecycle ? DEFAULT_CONFIG.recycleOptions[recycleType].discount : 0;
+  const customInputEl = document.getElementById('sales-custom-discount');
+  const discount = state.salesForm.hasRecycle
+    ? Math.max(0, Number(customInputEl ? customInputEl.value : stdUnitDisc * recycleQty))
+    : 0;
 
-  const today = new Date();
-  const expire = new Date(today);
-  expire.setMonth(expire.getMonth() + state.salesForm.warrantyMonths);
-  const warrantyNo = `HLF-${formatDateYMD(today).replace(/-/g, '')}-${String(Date.now()).slice(-4)}`;
+  const oldBatterySerial = state.salesForm.hasRecycle
+    ? (document.getElementById('sales-old-battery-serial')?.value ?? state.salesForm.oldBatterySerial ?? '').trim().toUpperCase()
+    : '';
 
   try {
-    // 1. 扣除庫存
-    await updateBatteryFields(bat.id, { stock: newStock });
-
-    // 2. 寫入銷貨紀錄
-    await insertLog({
+    const res = await executeSaleTx({
       battery_id: bat.id,
-      model: bat.model,
-      brand: bat.brand,
-      log_type: 'sales',
-      qty_change: -state.salesForm.qty,
+      qty: state.salesForm.qty,
       unit_price: bat.price,
-      unit_cost: bat.cost,
-      amount: finalTotal,
-      profit,
-      note: `${customerName} · 保固 ${state.salesForm.warrantyMonths} 個月${
-        state.salesForm.hasRecycle ? ` (含舊電池折抵 -$${discount})` : ''
-      }`,
-      operator_name: state.currentUser.displayName,
-      operator_role: state.currentUser.role,
-    });
-
-    // 3. 若有舊電池回收，更新暫存並寫入回收紀錄
-    if (state.salesForm.hasRecycle) {
-      const rType = state.salesForm.recycleType;
-      const updatedPending = {
-        ...state.recyclePending,
-        [rType]: Number(state.recyclePending[rType] || 0) + 1,
-      };
-      updatedPending.total =
-        Number(updatedPending.car_std || 0) + Number(updatedPending.car_lg || 0) + Number(updatedPending.moto || 0);
-      await saveSetting('recycle_pending', updatedPending);
-
-      await insertLog({
-        battery_id: null,
-        model: DEFAULT_CONFIG.recycleOptions[rType].label,
-        brand: '回收暫存',
-        log_type: 'recycle',
-        qty_change: 1,
-        unit_price: 0,
-        unit_cost: 0,
-        amount: -discount,
-        profit: 0,
-        note: `配合 ${customerName} 銷貨回收`,
-        operator_name: state.currentUser.displayName,
-        operator_role: state.currentUser.role,
-      });
-    }
-
-    // 4. 建立電子保固卡
-    const warranty = await insertWarranty({
-      warranty_no: warrantyNo,
-      battery_id: bat.id,
-      model: bat.model,
-      brand: bat.brand,
-      batch: bat.batch || '',
+      recycle_type: recycleType,
+      recycle_qty: recycleQty,
+      recycle_discount: discount,
+      old_battery_serial: oldBatterySerial,
       customer_name: customerName,
       phone,
-      line_user_id: state.currentUser.lineUserId || '',
-      qty: state.salesForm.qty,
       warranty_months: state.salesForm.warrantyMonths,
-      installed_at: formatDateYMD(today),
-      expires_at: formatDateYMD(expire),
-      final_amount: finalTotal,
-      has_recycle: state.salesForm.hasRecycle,
-      recycle_discount: discount,
-      operator_name: state.currentUser.displayName,
+      privacy_notice_ack: true,
+      note: `${customerName} · 保固 ${state.salesForm.warrantyMonths} 個月${
+        recycleQty > 0 ? ` (回收舊電池 ${recycleQty} 顆折抵 -$${discount})` : ''
+      }`,
     });
-
-    // 5. 若觸發低庫存水位，非同步呼叫 n8n Webhook 推播警報
-    if (newStock <= bat.safety_stock) {
-      triggerN8nEvent(state.storeConfig.n8nWebhookUrl, {
-        eventType: 'low_stock_alert',
-        lineTargetId: state.storeConfig.lineNotifyTargetId,
-        message: `⚠️【合力發低庫存警報】\n型號：${bat.brand} ${bat.model}\n目前庫存：${newStock} 顆（安全水位 ${bat.safety_stock} 顆）\n剛完成銷貨：${customerName} (-${state.salesForm.qty} 顆)\n經手人員：${state.currentUser.displayName}`,
-      });
-    }
 
     state.salesForm.customer = '';
     state.salesForm.phone = '';
+    state.salesForm.customDiscount = '';
+    state.salesForm.oldBatterySerial = '';
+    state.salesForm.privacyAck = false;
     await loadData(true);
-    showWarrantyModal(warranty);
-    showToast('出貨完成！已同步雲端並建立電子保固卡', 'success');
+    showWarrantyModal(res.warranty);
+    showToast('出貨完成！已透過單一交易同步雲端並建立電子保固卡', 'success');
   } catch (err) {
-    showToast(`出貨失敗：${err.message}`, 'error');
+    showToast(`🚨 ${err.message}`, 'error');
   }
 }
 
@@ -2470,7 +2516,7 @@ function showWarrantyModal(w) {
         w.phone
           ? `<div class="flex justify-between py-1 border-b border-slate-100">
               <span class="text-slate-400">聯絡電話</span>
-              <span class="font-medium text-slateDark">${escapeHtml(w.phone)}</span>
+              <span class="font-medium font-mono text-slateDark">${escapeHtml(formatWarrantyPhone(w.phone))}</span>
             </div>`
           : ''
       }
@@ -2544,40 +2590,26 @@ async function submitPurchase() {
     return;
   }
 
-  const unitCost = isManager() ? state.purchaseForm.unitCost : bat.cost;
-  const totalCost = state.purchaseForm.qty * unitCost;
+  const unitCost = isManager() ? state.purchaseForm.unitCost : Number(bat.cost || 0);
   const newBatch = state.purchaseForm.batch.trim() || bat.batch;
+  const reason = (state.purchaseForm.reason || '').trim();
 
   try {
-    await updateBatteryFields(bat.id, {
-      stock: bat.stock + state.purchaseForm.qty,
-      cost: unitCost,
-      batch: newBatch,
-      age_days: 0,
-      needs_charge: false,
-      supplier_id: sup?.id || bat.supplier_id,
-    });
-
-    await insertLog({
+    const res = await submitPurchaseTx({
       battery_id: bat.id,
-      model: bat.model,
-      brand: bat.brand,
-      log_type: 'purchase',
-      qty_change: state.purchaseForm.qty,
-      unit_price: bat.price,
+      supplier_id: sup?.id || bat.supplier_id,
+      qty: state.purchaseForm.qty,
       unit_cost: unitCost,
-      amount: totalCost,
-      profit: 0,
-      note: `${sup ? sup.name : '供應商'} 進貨 · 批號 ${newBatch}`,
-      operator_name: state.currentUser.displayName,
-      operator_role: state.currentUser.role,
+      batch: newBatch,
+      reason,
     });
-
-    showToast(`${bat.model} 已入庫 +${state.purchaseForm.qty} 顆！`, 'success');
+    state.purchaseForm.reason = '';
+    const extraMsg = res?.preservedNeedsCharge ? '（舊庫存補電提醒已保留）' : '';
+    showToast(`${bat.model} 已入庫 +${state.purchaseForm.qty} 顆！${extraMsg}`, 'success');
     await loadData(true);
     switchTab('inventory');
   } catch (err) {
-    showToast(`入庫失敗：${err.message}`, 'error');
+    showToast(`🚨 ${err.message}`, 'error');
   }
 }
 
@@ -2617,28 +2649,7 @@ async function submitRecycleSettlement() {
     newPending.total = newPending.car_std + newPending.car_lg + newPending.moto;
     await saveSetting('recycle_pending', newPending);
 
-    await insertLog({
-      battery_id: null,
-      model: `環保清運結算 (${vendorName})`,
-      brand: '舊電池清運',
-      log_type: 'recycle_settlement',
-      qty_change: -totalQty,
-      unit_price: 0,
-      unit_cost: 0,
-      amount: revenueAmount,
-      profit: revenueAmount,
-      note: `清運 ${totalQty} 顆 (汽${qtyCarStd}/大${qtyCarLg}/機${qtyMoto})${note ? ' · ' + note : ''}`,
-      operator_name: state.currentUser.displayName,
-      operator_role: state.currentUser.role,
-    });
-
-    triggerN8nEvent(state.storeConfig.n8nWebhookUrl, {
-      eventType: 'recycle_settlement',
-      lineTargetId: state.storeConfig.lineNotifyTargetId,
-      message: `♻️【合力發舊電池清運結算】\n廠商：${vendorName}\n清運總數：${totalQty} 顆 (汽${qtyCarStd}/大${qtyCarLg}/機${qtyMoto})\n回收收益：${formatCurrency(revenueAmount)}\n經手人員：${state.currentUser.displayName}`,
-    });
-
-    showToast(`已完成清運結算 ${totalQty} 顆，收益 ${formatCurrency(revenueAmount)}`, 'success');
+    showToast(`已完成清運結算 ${totalQty} 顆，收益 ${formatCurrency(revenueAmount)}（已透過後端通報）`, 'success');
     await loadData(true);
   } catch (err) {
     showToast(`清運結算失敗：${err.message}`, 'error');
@@ -2646,6 +2657,10 @@ async function submitRecycleSettlement() {
 }
 
 function handleExport(type) {
+  if (isPartner()) {
+    showToast('⛔ 合作廠商權限不可匯出門市報表', 'error');
+    return;
+  }
   if (type === 'inventory') {
     exportInventoryCsv(state.batteries, isManager());
     showToast('已匯出庫存盤點表 CSV', 'success');
@@ -2653,7 +2668,11 @@ function handleExport(type) {
     exportSalesProfitCsv(state.logs, isManager());
     showToast(`已匯出銷貨${isManager() ? '毛利' : '明細'}報表 CSV`, 'success');
   } else if (type === 'warranties') {
-    exportWarrantiesCsv(state.warranties);
+    if (!isManager()) {
+      showToast('⛔ 依據《個資法》規範，僅執行長與店長可匯出完整客戶保固名冊 CSV', 'error');
+      return;
+    }
+    exportWarrantiesCsv(state.warranties, true);
     showToast('已匯出電子保固名冊 CSV', 'success');
   } else if (type === 'deliveries') {
     exportDeliveryReceiptsCsv(state.deliveryReceipts, isManager());
@@ -2885,37 +2904,7 @@ async function submitB2bDelivery() {
   const receiptNo = `HLF-DLV-${formatDateYMD(new Date()).replace(/-/g, '')}-${String(Date.now()).slice(-4)}`;
 
   try {
-    // 1. 逐品項扣除庫存並偵測低水位
-    const lowStockAlerts = [];
-    for (const [batId, deductQty] of Object.entries(qtyByBatId)) {
-      const bat = state.batteries.find((b) => b.id === batId);
-      const newStock = bat.stock - deductQty;
-      await updateBatteryFields(batId, { stock: newStock });
-      if (newStock <= bat.safety_stock) {
-        lowStockAlerts.push(`${bat.brand} ${bat.model} (剩 ${newStock} / 安全 ${bat.safety_stock})`);
-      }
-    }
-
-    // 2. 逐筆寫入銷貨異動紀錄
-    for (const it of enrichedItems) {
-      await insertLog({
-        battery_id: it.battery_id,
-        model: it.model,
-        brand: it.brand,
-        log_type: 'sales',
-        qty_change: -it.qty,
-        unit_price: it.unit_price,
-        unit_cost: it.unit_cost,
-        amount: it.subtotal,
-        profit: it.profit,
-        note: `B2B 簽收單 ${receiptNo} · ${customerName} (${df.paymentMethod})`,
-        operator_name: state.currentUser.displayName,
-        operator_role: state.currentUser.role,
-      });
-    }
-
-    // 3. 寫入 B2B 電子簽收單主檔
-    const savedReceipt = await insertDeliveryReceipt({
+    const res = await submitB2bDeliveryTx({
       receipt_no: receiptNo,
       customer_name: customerName,
       contact_name: df.contactName.trim(),
@@ -2926,26 +2915,13 @@ async function submitB2bDelivery() {
       items: enrichedItems,
       total_qty: totalQty,
       total_amount: totalAmount,
-      total_profit: totalProfit,
       checklist: df.checklist,
       signature_data: signatureData,
       photo_data: df.photoData || '',
       signed_by: df.contactName.trim() || customerName,
       note: df.note.trim(),
-      operator_name: state.currentUser.displayName,
-      operator_role: state.currentUser.role,
     });
-
-    // 4. n8n 即時通知執行長（送貨簽收完成 + 低庫存警報）
-    if (state.storeConfig.lineNotifyTargetId) {
-      const itemText = enrichedItems.map((it) => `• ${it.model} × ${it.qty} (${formatCurrency(it.subtotal)})`).join('\n');
-      const alertText = lowStockAlerts.length > 0 ? `\n\n⚠️ 觸發低庫存警報：\n${lowStockAlerts.join('\n')}` : '';
-      triggerN8nEvent(state.storeConfig.n8nWebhookUrl, {
-        eventType: 'b2b_delivery_signed',
-        lineTargetId: state.storeConfig.lineNotifyTargetId,
-        message: `📦【合力發 B2B 送貨簽收完成】\n單號：${receiptNo}\n收貨廠商：${customerName}\n付款方式：${df.paymentMethod}\n明細：\n${itemText}\n總計：${totalQty} 顆 ｜ ${formatCurrency(totalAmount)}\n送貨員：${state.currentUser.displayName}${alertText}`,
-      });
-    }
+    const savedReceipt = res.receipt;
 
     // 5. 重置表單並彈出正式電子簽收單憑證
     const firstBat = state.batteries[0];
@@ -2968,7 +2944,7 @@ async function submitB2bDelivery() {
     showDeliveryReceiptModal(savedReceipt);
     showToast('B2B 電子簽收單已存檔並自動扣除庫存！', 'success');
   } catch (err) {
-    showToast(`簽收存檔失敗：${err.message}`, 'error');
+    showToast(`🚨 ${err.message}`, 'error');
   }
 }
 
@@ -3099,7 +3075,7 @@ function setDeliveryPaymentFilter(pf) {
   renderCurrentTab();
 }
 
-// ==================== 系統設定抽屜 (角色權限 / 供應商 / LIFF & n8n) ====================
+// ==================== 系統設定抽屜 (角色權限 / 供應商 / LIFF & LINE 推播) ====================
 function openSettingsSheet(subTab = 'role') {
   state.settingsSubTab = subTab;
   renderSettingsSheet();
@@ -3110,7 +3086,7 @@ function renderSettingsSheet() {
   const tabs = [
     { key: 'role', label: '角色權限' },
     { key: 'suppliers', label: '供應商管理' },
-    { key: 'integrations', label: 'LIFF & n8n' },
+    { key: 'integrations', label: 'LIFF & 推播' },
   ];
 
   const content = document.getElementById('bottom-sheet-content');
@@ -3155,10 +3131,10 @@ function renderRoleSettings() {
   return `
     <div class="space-y-3 text-xs">
       ${
-        !isLive && isLocalDevHost()
+        !isLive && isMockModeEnabled()
           ? `<div class="bg-slate-50 p-3 rounded-xl border border-slate-200 space-y-2">
-              <div class="font-bold text-slateDark">本機測試模式：切換三級角色預覽</div>
-              <div class="grid grid-cols-3 gap-1.5">
+              <div class="font-bold text-slateDark">模擬測試模式 (?mock=1)：切換四級角色與路人測試</div>
+              <div class="grid grid-cols-2 gap-1.5">
                 <button onclick="switchDemoRole('ceo')" class="p-2 rounded-xl border text-center transition ${
                   isCeo() ? 'bg-purple-50 border-purple-400 text-purple-900 font-bold' : 'bg-white border-slate-200 text-slate-600'
                 }">👑 執行長</button>
@@ -3168,6 +3144,9 @@ function renderRoleSettings() {
                 <button onclick="switchDemoRole('technician')" class="p-2 rounded-xl border text-center transition ${
                   state.currentUser.role === 'technician' ? 'bg-line/10 border-line text-slateDark font-bold' : 'bg-white border-slate-200 text-slate-600'
                 }">🔧 技師</button>
+                <button onclick="switchDemoRole('partner')" class="p-2 rounded-xl border text-center transition ${
+                  isPartner() ? 'bg-blue-50 border-blue-400 text-blue-900 font-bold' : 'bg-white border-slate-200 text-slate-600'
+                }">🤝 合作廠商</button>
               </div>
               <div class="grid grid-cols-2 gap-1.5 pt-1">
                 <button onclick="previewLockScreenDemo('login')" class="py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold rounded-lg text-[11px]">預覽登入鎖屏</button>
@@ -3315,6 +3294,10 @@ function renderIntegrationSettings() {
   const cfg = state.storeConfig;
   return `
     <div class="space-y-3 text-xs">
+      <div class="bg-emerald-50 border border-emerald-200 rounded-xl p-2.5 text-[11px] text-emerald-800 leading-relaxed">
+        <strong>永久免費雲端架構</strong>：所有 LINE 推播、低庫存即時警戒與每日 09:00 自動巡檢皆已由 <strong>Supabase Edge Functions + pg_cron</strong> 原生驅動。
+      </div>
+
       <div>
         <label class="block font-bold text-slate-600 mb-1">LINE LIFF ID</label>
         <input id="cfg-liff-id" type="text" value="${escapeHtml(cfg.liffId || '')}" placeholder="例：200xxxxxxx-xxxxxxxx" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 font-mono">
@@ -3322,18 +3305,13 @@ function renderIntegrationSettings() {
       </div>
 
       <div>
-        <label class="block font-bold text-slate-600 mb-1">n8n 事件通知 Webhook URL</label>
-        <input id="cfg-webhook-url" type="url" value="${escapeHtml(cfg.n8nWebhookUrl || '')}" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 font-mono text-[11px]">
-      </div>
-
-      <div>
         <label class="block font-bold text-slate-600 mb-1">LINE 通知對象 ID (店長 User ID 或門市群組 Group ID)</label>
         <input id="cfg-line-target" type="text" value="${escapeHtml(cfg.lineNotifyTargetId || '')}" placeholder="Uxxxxxxxx... 或 Cxxxxxxxx..." class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 font-mono">
-        <p class="text-[10px] text-slate-400 mt-1">低庫存即時警報與每日 09:00 庫存晨報將推播至此對象</p>
+        <p class="text-[10px] text-slate-400 mt-1">低庫存即時警報與每日 09:00 庫存巡檢晨報將推播至此對象</p>
       </div>
 
       <div class="grid grid-cols-2 gap-2 pt-1">
-        <button onclick="testN8nWebhook()" class="py-2.5 bg-slate-100 hover:bg-slate-200 text-slateDark font-bold rounded-xl">測試 n8n 連線</button>
+        <button onclick="testLineNotify()" class="py-2.5 bg-slate-100 hover:bg-slate-200 text-slateDark font-bold rounded-xl">測試 LINE 推播</button>
         <button onclick="submitIntegrationSettings()" class="py-2.5 bg-line hover:bg-lineDark text-white font-bold rounded-xl">儲存設定</button>
       </div>
 
@@ -3346,34 +3324,53 @@ function renderIntegrationSettings() {
   `;
 }
 
-function switchDemoRole(role) {
+function applyDemoRoleState(role) {
   if (role === 'ceo') {
     state.currentUser = {
-      lineUserId: 'Uc8f292c3637e38ba199c9a7405dbf88f',
+      lineUserId: 'MOCK_CEO_001',
       displayName: '合力發執行長',
       role: 'ceo',
       title: '執行長 (CEO)',
+      partnerCompanyName: '',
       pictureUrl: '',
     };
   } else if (role === 'manager') {
     state.currentUser = {
-      lineUserId: 'DEMO_MANAGER',
+      lineUserId: 'MOCK_MGR_001',
       displayName: '陳店長',
       role: 'manager',
       title: '門市店長',
+      partnerCompanyName: '',
       pictureUrl: '',
     };
+  } else if (role === 'partner') {
+    state.currentUser = {
+      lineUserId: 'MOCK_PARTNER_001',
+      displayName: '大安汽車保修廠',
+      role: 'partner',
+      title: '合作廠商',
+      partnerCompanyName: '大安汽車保修廠',
+      pictureUrl: '',
+    };
+    state.currentTab = 'logs';
   } else {
     state.currentUser = {
-      lineUserId: 'DEMO_TECH',
+      lineUserId: 'MOCK_TECH_001',
       displayName: '王技師',
       role: 'technician',
       title: '門市倉管技師',
+      partnerCompanyName: '',
       pictureUrl: '',
     };
   }
+  setApiMockContext(state.currentUser);
+}
+
+async function switchDemoRole(role) {
+  applyDemoRoleState(role);
   updateHeaderUI();
-  renderCurrentTab();
+  updateNavUI();
+  await loadData(true);
   renderSettingsSheet();
   showToast(`已切換為「${state.currentUser.displayName}」(${getRoleMeta(role).label}權限)`, 'info');
 }
@@ -3395,21 +3392,8 @@ async function handleReviewStaff(staffId, status, role) {
       reviewedBy: state.currentUser.displayName,
     });
 
-    // 若對象為真實 LINE User ID，透過 n8n 推播審核結果給申請人
-    if (target.line_user_id && target.line_user_id.startsWith('U')) {
-      const msg =
-        status === 'approved'
-          ? `✅【合力發進銷存權限已開通】\n${target.display_name} 您好，執行長已核准您的存取申請！\n核定角色：${meta.label}\n現在重新整理即可進入系統作業。`
-          : `❌【合力發進銷存申請未通過】\n${target.display_name} 您好，您的系統存取申請未通過審核，如有疑問請直接聯繫執行長。`;
-      triggerN8nEvent(state.storeConfig.n8nWebhookUrl, {
-        eventType: 'staff_review_result',
-        lineTargetId: target.line_user_id,
-        message: msg,
-      });
-    }
-
     showToast(
-      status === 'approved' ? `已核准 ${target.display_name} 為「${meta.label}」` : `已駁回 ${target.display_name} 的申請`,
+      status === 'approved' ? `已核准 ${target.display_name} 為「${meta.label}」並透過 LINE 通知申請人` : `已駁回 ${target.display_name} 的申請`,
       status === 'approved' ? 'success' : 'info'
     );
     await loadData(true);
@@ -3524,9 +3508,8 @@ async function submitIntegrationSettings() {
     return;
   }
   const newConfig = {
-    ...state.storeConfig,
+    storeName: state.storeConfig.storeName || DEFAULT_CONFIG.storeName,
     liffId: liffIdVal,
-    n8nWebhookUrl: document.getElementById('cfg-webhook-url').value.trim(),
     lineNotifyTargetId: document.getElementById('cfg-line-target').value.trim(),
   };
   try {
@@ -3539,19 +3522,14 @@ async function submitIntegrationSettings() {
   }
 }
 
-async function testN8nWebhook() {
-  const webhookUrl = document.getElementById('cfg-webhook-url').value.trim();
+async function testLineNotify() {
   const targetId = document.getElementById('cfg-line-target').value.trim();
-  showToast('正在發送測試事件至 n8n...', 'info');
-  const res = await triggerN8nEvent(webhookUrl, {
-    eventType: 'connection_test',
-    lineTargetId: targetId,
-    message: `✅【合力發電池 進銷存系統連線測試】\n操作人員：${state.currentUser.displayName}\n時間：${new Date().toLocaleString('zh-TW', { hour12: false })}`,
-  });
-  if (res.ok) {
-    showToast(res.data?.notified ? 'n8n 連線成功，已推播測試訊息至 LINE！' : 'n8n Webhook 連線正常（尚未設定 LINE 推播對象 ID）', 'success');
-  } else {
-    showToast(`n8n 測試失敗 (${res.status || res.error || '網路錯誤'})`, 'error');
+  showToast('正在透過 Supabase Edge Function 發送測試訊息...', 'info');
+  try {
+    const res = await testLineNotification(targetId);
+    showToast(res.message || (res.notified ? 'LINE 推播測試成功！' : '後端連線正常'), res.notified ? 'success' : 'info');
+  } catch (err) {
+    showToast(`推播測試失敗：${err.message}`, 'error');
   }
 }
 
@@ -3629,7 +3607,7 @@ Object.assign(window, {
   submitAddSupplier,
   handleArchiveSupplier,
   submitIntegrationSettings,
-  testN8nWebhook,
+  testLineNotify,
   triggerLineLogin,
   logoutLine,
   handleAuthLoginClick,

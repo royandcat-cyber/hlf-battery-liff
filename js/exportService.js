@@ -77,9 +77,12 @@ export function exportSalesProfitCsv(logs, isManager) {
   downloadCsv(`合力發_銷貨${isManager ? '毛利' : '明細'}報表_${getDateTag()}.csv`, headers, rows);
 }
 
-// 3. 匯出電子保固名冊
-export function exportWarrantiesCsv(warranties) {
-  const headers = ['保固單號', '車牌/客戶', '聯絡電話', '品牌', '型號', '批號', '數量', '保固月數', '安裝日', '到期日', '實付金額', '舊品折抵', '經手技師'];
+// 3. 匯出電子保固名冊（台灣個資法合規：僅執行長與店長可匯出完整客戶名冊）
+export function exportWarrantiesCsv(warranties, isManager = false) {
+  if (!isManager) {
+    return false;
+  }
+  const headers = ['保固單號', '車牌/客戶', '聯絡電話', '品牌', '型號', '批號', '數量', '保固月數', '安裝日', '到期日', '實付金額', '回收顆數', '舊品折抵', '經手技師'];
   const rows = warranties.map((w) => [
     w.warranty_no,
     w.customer_name,
@@ -92,11 +95,13 @@ export function exportWarrantiesCsv(warranties) {
     w.installed_at,
     w.expires_at,
     w.final_amount,
+    w.recycle_qty || (w.has_recycle ? 1 : 0),
     w.has_recycle ? w.recycle_discount : 0,
     w.operator_name,
   ]);
 
   downloadCsv(`合力發_電子保固名冊_${getDateTag()}.csv`, headers, rows);
+  return true;
 }
 
 // 4. 匯出 B2B 送貨簽收月結對帳表
