@@ -119,3 +119,31 @@ create table if not exists public.hlf_settings (
   value jsonb not null,
   updated_at timestamptz not null default now()
 );
+
+create table if not exists public.hlf_delivery_receipts (
+  id uuid primary key default gen_random_uuid(),
+  receipt_no text not null unique,
+  customer_name text not null,
+  contact_name text not null default '',
+  phone text not null default '',
+  delivery_address text not null default '',
+  tax_id text not null default '',
+  payment_method text not null default '月結掛帳' check (payment_method in ('月結掛帳', '貨到收現', '匯款轉帳', '支票')),
+  items jsonb not null default '[]'::jsonb,
+  total_qty integer not null default 0 check (total_qty > 0),
+  total_amount integer not null default 0 check (total_amount >= 0),
+  total_profit integer not null default 0,
+  checklist jsonb not null default '{}'::jsonb,
+  signature_data text not null,
+  photo_data text not null default '',
+  signed_by text not null default '',
+  note text not null default '',
+  operator_name text not null default '',
+  operator_role text not null default 'technician',
+  signed_at timestamptz not null default now(),
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_hlf_delivery_signed_at on public.hlf_delivery_receipts(signed_at desc);
+create index if not exists idx_hlf_delivery_customer on public.hlf_delivery_receipts(customer_name);
+create index if not exists idx_hlf_delivery_payment on public.hlf_delivery_receipts(payment_method);

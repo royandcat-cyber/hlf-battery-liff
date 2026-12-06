@@ -11,6 +11,7 @@ import {
   upsertSupplier,
   archiveSupplier,
   insertRecycleSettlement,
+  insertDeliveryReceipt,
   saveSetting,
   upsertStaff,
   submitAccessRequest,
@@ -28,23 +29,29 @@ import {
   closeLiffWindow,
   scanBarcodeWithLiff,
   shareWarrantyCard,
+  shareDeliveryReceiptCard,
 } from './liffService.js';
 import { triggerN8nEvent } from './n8nService.js';
 import {
   exportInventoryCsv,
   exportSalesProfitCsv,
   exportWarrantiesCsv,
+  exportDeliveryReceiptsCsv,
 } from './exportService.js';
+import { SignaturePad, compressImageFile } from './signaturePad.js';
 
 // ==================== 狀態管理 ====================
 const state = {
   loading: true,
   syncing: false,
   currentTab: 'dashboard',
-  logsSubTab: 'logs', // 'logs' | 'warranties' | 'recycle_reports'
+  salesMode: 'retail', // 'retail' | 'b2b_delivery'
+  logsSubTab: 'logs', // 'logs' | 'deliveries' | 'warranties' | 'recycle_reports'
   settingsSubTab: 'role', // 'role' | 'suppliers' | 'integrations'
   searchQuery: '',
   warrantySearch: '',
+  deliverySearch: '',
+  deliveryPaymentFilter: '全部',
   categoryFilter: '全部',
   logFilter: '全部',
   // 當前登入者
@@ -69,6 +76,7 @@ const state = {
   warranties: [],
   settlements: [],
   staff: [],
+  deliveryReceipts: [],
   recyclePending: { car_std: 0, car_lg: 0, moto: 0, total: 0 },
   storeConfig: {
     storeName: DEFAULT_CONFIG.storeName,
@@ -103,10 +111,34 @@ const state = {
     revenueAmount: 0,
     note: '',
   },
-  // 目前開啟中的保固卡
+  // B2B 送貨電子簽收單表單
+  deliveryForm: {
+    customerName: '',
+    contactName: '',
+    phone: '',
+    address: '',
+    taxId: '',
+    paymentMethod: '月結掛帳',
+    signedBy: '',
+    note: '',
+    items: [], // [{ batteryId, qty, unitPrice }]
+    checklist: {
+      noDamage: true,
+      noLeak: true,
+      batchChecked: true,
+      voltageOk: true,
+    },
+    photoData: '',
+    signatureData: '',
+  },
+  // 目前開啟中的保固卡 / 簽收單
   activeWarranty: null,
+  activeDeliveryReceipt: null,
   activeStocktakeId: null,
 };
+
+let inlineSignPad = null;
+let fullscreenSignPad = null;
 
 // ==================== 工具函式 ====================
 function isCeo() {
@@ -238,12 +270,17 @@ async function loadData(silent = false) {
     state.warranties = data.warranties;
     state.settlements = data.settlements;
     state.staff = data.staff;
+    state.deliveryReceipts = data.deliveryReceipts || [];
     state.recyclePending = data.recyclePending;
     state.storeConfig = data.storeConfig;
 
     // 預設表單選中項目
     if (!state.salesForm.batteryId && state.batteries.length > 0) {
       state.salesForm.batteryId = state.batteries[0].id;
+    }
+    if (state.deliveryForm.items.length === 0 && state.batteries.length > 0) {
+      const firstBat = state.batteries[0];
+      state.deliveryForm.items = [{ batteryId: firstBat.id, qty: 1, unitPrice: firstBat.price }];
     }
     if (!state.purchaseForm.supplierId && state.suppliers.length > 0) {
       state.purchaseForm.supplierId = state.suppliers[0].id;
@@ -696,7 +733,10 @@ function renderCurrentTab() {
       main.innerHTML = renderInventory();
       break;
     case 'sales':
-      main.innerHTML = renderSales();
+      main.innerHTML = renderSalesHub();
+      if (state.salesMode === 'b2b_delivery') {
+        requestAnimationFrame(() => mountInlineSignaturePad());
+      }
       break;
     case 'purchase':
       main.innerHTML = renderPurchase();
@@ -784,18 +824,22 @@ function renderDashboard() {
     <!-- 常用快捷作業 -->
     <div class="mb-6">
       <h2 class="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2.5 px-0.5">常用快捷作業</h2>
-      <div class="grid grid-cols-3 gap-2.5">
-        <button onclick="quickScanSales()" class="bg-line hover:bg-lineDark text-white p-3 rounded-2xl shadow-md shadow-line/20 flex flex-col items-center justify-center gap-1.5 active:scale-95 transition">
-          <i data-lucide="scan-barcode" class="w-5 h-5"></i>
-          <span class="text-xs font-bold">掃碼銷貨</span>
+      <div class="grid grid-cols-4 gap-2">
+        <button onclick="quickScanSales()" class="bg-line hover:bg-lineDark text-white p-2.5 rounded-2xl shadow-md shadow-line/20 flex flex-col items-center justify-center gap-1 active:scale-95 transition">
+          <i data-lucide="scan-barcode" class="w-4 h-4"></i>
+          <span class="text-[11px] font-bold">掃碼銷貨</span>
         </button>
-        <button onclick="switchTab('purchase')" class="bg-slateDark hover:bg-slate-800 text-white p-3 rounded-2xl shadow-md flex flex-col items-center justify-center gap-1.5 active:scale-95 transition">
-          <i data-lucide="truck" class="w-5 h-5"></i>
-          <span class="text-xs font-bold">進貨入庫</span>
+        <button onclick="goToB2bDelivery()" class="bg-indigo-600 hover:bg-indigo-700 text-white p-2.5 rounded-2xl shadow-md flex flex-col items-center justify-center gap-1 active:scale-95 transition">
+          <i data-lucide="pen-tool" class="w-4 h-4"></i>
+          <span class="text-[11px] font-bold">B2B 簽收</span>
         </button>
-        <button onclick="goToWarrantyLookup()" class="bg-white hover:bg-slate-50 text-slateDark border border-slate-200 p-3 rounded-2xl shadow-sm flex flex-col items-center justify-center gap-1.5 active:scale-95 transition">
-          <i data-lucide="shield-check" class="w-5 h-5 text-line"></i>
-          <span class="text-xs font-bold">保固查詢</span>
+        <button onclick="switchTab('purchase')" class="bg-slateDark hover:bg-slate-800 text-white p-2.5 rounded-2xl shadow-md flex flex-col items-center justify-center gap-1 active:scale-95 transition">
+          <i data-lucide="truck" class="w-4 h-4"></i>
+          <span class="text-[11px] font-bold">進貨入庫</span>
+        </button>
+        <button onclick="goToWarrantyLookup()" class="bg-white hover:bg-slate-50 text-slateDark border border-slate-200 p-2.5 rounded-2xl shadow-sm flex flex-col items-center justify-center gap-1 active:scale-95 transition">
+          <i data-lucide="shield-check" class="w-4 h-4 text-line"></i>
+          <span class="text-[11px] font-bold">保固查詢</span>
         </button>
       </div>
     </div>
@@ -1000,7 +1044,253 @@ function renderInventory() {
   `;
 }
 
-// ==================== 3. 銷貨 (Sales + Recycle + E-Warranty) ====================
+// ==================== 3. 銷貨中心 (零售掃碼銷貨 / B2B 送貨電子簽收單) ====================
+function renderSalesHub() {
+  return `
+    <div class="grid grid-cols-2 gap-1.5 bg-slate-200/70 p-1 rounded-2xl mb-4">
+      <button onclick="setSalesMode('retail')" class="py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition ${
+        state.salesMode === 'retail' ? 'bg-white text-slateDark shadow-sm' : 'text-slate-500 hover:text-slateDark'
+      }">
+        <i data-lucide="scan-barcode" class="w-3.5 h-3.5 ${state.salesMode === 'retail' ? 'text-line' : ''}"></i>
+        <span>零售掃碼銷貨</span>
+      </button>
+      <button onclick="setSalesMode('b2b_delivery')" class="py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition ${
+        state.salesMode === 'b2b_delivery' ? 'bg-white text-slateDark shadow-sm' : 'text-slate-500 hover:text-slateDark'
+      }">
+        <i data-lucide="pen-tool" class="w-3.5 h-3.5 ${state.salesMode === 'b2b_delivery' ? 'text-indigo-600' : ''}"></i>
+        <span>B2B 送貨簽收單</span>
+      </button>
+    </div>
+    ${state.salesMode === 'b2b_delivery' ? renderB2bDeliveryForm() : renderSales()}
+  `;
+}
+
+function renderB2bDeliveryForm() {
+  const df = state.deliveryForm;
+  const paymentMethods = ['月結掛帳', '貨到收現', '匯款轉帳', '支票'];
+  const checklistDefs = [
+    { key: 'noDamage', label: '外觀無破損變形' },
+    { key: 'noLeak', label: '無漏液 / 端子完整' },
+    { key: 'batchChecked', label: '製造批號與保固確認' },
+    { key: 'voltageOk', label: '交貨電壓檢測正常' },
+  ];
+
+  let totalQty = 0;
+  let totalAmount = 0;
+  let totalCost = 0;
+  df.items.forEach((row) => {
+    const bat = state.batteries.find((b) => b.id === row.batteryId);
+    const q = Math.max(1, Number(row.qty || 1));
+    const p = Math.max(0, Number(row.unitPrice || 0));
+    totalQty += q;
+    totalAmount += q * p;
+    totalCost += q * Number(bat?.cost || 0);
+  });
+  const estProfit = totalAmount - totalCost;
+
+  return `
+    <div class="space-y-4">
+      <!-- 1. 收貨廠商與付款資訊 -->
+      <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-3">
+        <div class="flex items-center justify-between">
+          <h3 class="text-xs font-bold text-slateDark flex items-center gap-1.5">
+            <i data-lucide="building-2" class="w-4 h-4 text-indigo-600"></i> 收貨廠商資訊 (B2B)
+          </h3>
+          <span class="text-[10px] font-semibold text-slate-400">送貨員：${escapeHtml(state.currentUser.displayName)}</span>
+        </div>
+
+        <div>
+          <label class="block text-[11px] font-bold text-slate-600 mb-1">收貨廠商 / 保修廠名稱 *</label>
+          <input type="text" value="${escapeHtml(df.customerName)}" oninput="state.deliveryForm.customerName = this.value" placeholder="例：順達汽車保修廠、冠宇電池行" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-semibold focus:outline-none focus:border-line">
+        </div>
+
+        <div class="grid grid-cols-2 gap-2.5">
+          <div>
+            <label class="block text-[11px] font-bold text-slate-600 mb-1">聯絡人 / 簽收人</label>
+            <input type="text" value="${escapeHtml(df.contactName)}" oninput="state.deliveryForm.contactName = this.value" placeholder="例：張師傅" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs focus:outline-none focus:border-line">
+          </div>
+          <div>
+            <label class="block text-[11px] font-bold text-slate-600 mb-1">聯絡電話</label>
+            <input type="tel" value="${escapeHtml(df.phone)}" oninput="state.deliveryForm.phone = this.value" placeholder="02-xxxx-xxxx" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs focus:outline-none focus:border-line">
+          </div>
+        </div>
+
+        <div class="grid grid-cols-3 gap-2.5">
+          <div class="col-span-2">
+            <label class="block text-[11px] font-bold text-slate-600 mb-1">送貨地址</label>
+            <input type="text" value="${escapeHtml(df.address)}" oninput="state.deliveryForm.address = this.value" placeholder="新北市三重區..." class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs focus:outline-none focus:border-line">
+          </div>
+          <div>
+            <label class="block text-[11px] font-bold text-slate-600 mb-1">統一編號</label>
+            <input type="text" maxlength="8" value="${escapeHtml(df.taxId)}" oninput="state.deliveryForm.taxId = this.value" placeholder="8碼統編" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-2 text-xs font-mono focus:outline-none focus:border-line">
+          </div>
+        </div>
+
+        <div>
+          <label class="block text-[11px] font-bold text-slate-600 mb-1.5">B2B 付款與帳款方式</label>
+          <div class="grid grid-cols-4 gap-1.5">
+            ${paymentMethods
+              .map(
+                (pm) => `
+              <button type="button" onclick="setDeliveryPayment('${pm}')" class="py-2 px-1 rounded-xl border text-[11px] font-bold transition ${
+                  df.paymentMethod === pm
+                    ? 'bg-slateDark text-white border-slateDark shadow-sm'
+                    : 'bg-slate-50 text-slate-600 border-slate-200'
+                }">${pm}</button>`
+              )
+              .join('')}
+          </div>
+        </div>
+      </div>
+
+      <!-- 2. 多品項電池送貨明細 -->
+      <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-3">
+        <div class="flex items-center justify-between">
+          <h3 class="text-xs font-bold text-slateDark flex items-center gap-1.5">
+            <i data-lucide="boxes" class="w-4 h-4 text-line"></i> 電池送貨明細 (${df.items.length} 項)
+          </h3>
+          <button type="button" onclick="addDeliveryItemRow()" class="text-[11px] font-bold text-lineDark bg-line/10 hover:bg-line/20 px-2.5 py-1 rounded-lg flex items-center gap-1">
+            <i data-lucide="plus" class="w-3.5 h-3.5"></i> 新增品項
+          </button>
+        </div>
+
+        <div class="space-y-2.5">
+          ${df.items
+            .map((row, idx) => {
+              const bat = state.batteries.find((b) => b.id === row.batteryId) || state.batteries[0];
+              const sub = Number(row.qty || 1) * Number(row.unitPrice || 0);
+              return `
+                <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/80 space-y-2">
+                  <div class="flex items-center gap-2">
+                    <select onchange="updateDeliveryItem(${idx}, 'batteryId', this.value)" class="flex-1 bg-white border border-slate-200 rounded-lg px-2.5 py-2 text-xs font-bold text-slateDark">
+                      ${state.batteries
+                        .map(
+                          (b) =>
+                            `<option value="${b.id}" ${b.id === row.batteryId ? 'selected' : ''}>${escapeHtml(b.model)} (${escapeHtml(b.brand)}) · 庫存:${b.stock}</option>`
+                        )
+                        .join('')}
+                    </select>
+                    ${
+                      df.items.length > 1
+                        ? `<button type="button" onclick="removeDeliveryItemRow(${idx})" class="p-1.5 text-red-500 hover:bg-red-50 rounded-lg" aria-label="移除品項"><i data-lucide="trash-2" class="w-4 h-4"></i></button>`
+                        : ''
+                    }
+                  </div>
+                  <div class="grid grid-cols-3 gap-2 items-center text-xs">
+                    <div>
+                      <span class="block text-[10px] text-slate-400 mb-0.5">數量 (顆)</span>
+                      <input type="number" min="1" max="${Math.max(1, bat?.stock || 99)}" value="${row.qty}" onchange="updateDeliveryItem(${idx}, 'qty', this.value)" class="w-full bg-white border border-slate-200 rounded-lg px-2 py-1.5 font-bold text-center">
+                    </div>
+                    <div>
+                      <span class="block text-[10px] text-slate-400 mb-0.5">批發單價 ($)</span>
+                      <input type="number" min="0" value="${row.unitPrice}" onchange="updateDeliveryItem(${idx}, 'unitPrice', this.value)" class="w-full bg-white border border-slate-200 rounded-lg px-2 py-1.5 font-bold text-center">
+                    </div>
+                    <div class="text-right">
+                      <span class="block text-[10px] text-slate-400 mb-0.5">批號 ${escapeHtml(bat?.batch || '-')}</span>
+                      <span class="font-bold text-line">${formatCurrency(sub)}</span>
+                    </div>
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+
+        <div class="bg-slate-900 text-white p-3 rounded-xl flex items-center justify-between text-xs">
+          <div>
+            <span class="text-slate-400">送貨總計：</span>
+            <strong class="text-sm">${totalQty} 顆</strong>
+            ${isManager() ? `<span class="text-[10px] text-amber-300 ml-2">(預估毛利 ${formatCurrency(estProfit)})</span>` : ''}
+          </div>
+          <div class="text-base font-bold text-line">${formatCurrency(totalAmount)}</div>
+        </div>
+      </div>
+
+      <!-- 3. 電池點交檢查勾選 -->
+      <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-2.5">
+        <h3 class="text-xs font-bold text-slateDark flex items-center gap-1.5">
+          <i data-lucide="clipboard-check" class="w-4 h-4 text-line"></i> 電池交貨點收檢查
+        </h3>
+        <div class="grid grid-cols-2 gap-2">
+          ${checklistDefs
+            .map(
+              (c) => `
+            <label class="flex items-center gap-2 p-2.5 rounded-xl border text-xs cursor-pointer transition ${
+                df.checklist[c.key] ? 'bg-line/5 border-line/40 text-slateDark font-bold' : 'bg-slate-50 border-slate-200 text-slate-500'
+              }">
+              <input type="checkbox" ${df.checklist[c.key] ? 'checked' : ''} onchange="toggleDeliveryChecklist('${c.key}', this.checked)" class="accent-[#06C755] w-4 h-4 rounded">
+              <span>${c.label}</span>
+            </label>`
+            )
+            .join('')}
+        </div>
+      </div>
+
+      <!-- 4. 送貨現場拍照存證 -->
+      <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-2.5">
+        <div class="flex items-center justify-between">
+          <h3 class="text-xs font-bold text-slateDark flex items-center gap-1.5">
+            <i data-lucide="camera" class="w-4 h-4 text-sky-600"></i> 送貨現場拍照存證 (選填)
+          </h3>
+          ${
+            df.photoData
+              ? `<button type="button" onclick="clearDeliveryPhoto()" class="text-[11px] text-red-500 font-bold">移除重拍</button>`
+              : ''
+          }
+        </div>
+        ${
+          df.photoData
+            ? `<img src="${df.photoData}" alt="交貨現場照片" class="w-full max-h-48 object-cover rounded-xl border border-slate-200">`
+            : `<label class="flex flex-col items-center justify-center gap-1.5 py-4 px-3 rounded-xl border-2 border-dashed border-slate-200 bg-slate-50 hover:bg-slate-100 cursor-pointer text-slate-500 transition">
+                <i data-lucide="camera" class="w-6 h-6 text-slate-400"></i>
+                <span class="text-xs font-bold text-slateDark">點擊開啟相機拍照 / 選擇相片</span>
+                <span class="text-[10px] text-slate-400">系統將自動壓縮為輕量圖檔隨簽收單存檔</span>
+                <input type="file" accept="image/*" capture="environment" onchange="handleDeliveryPhotoChange(this)" class="hidden">
+              </label>`
+        }
+      </div>
+
+      <!-- 5. 客戶空白手寫簽名板 (必填確認收貨) -->
+      <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-2.5">
+        <div class="flex items-center justify-between">
+          <h3 class="text-xs font-bold text-slateDark flex items-center gap-1.5">
+            <i data-lucide="pen-tool" class="w-4 h-4 text-indigo-600"></i> 客戶空白手寫簽名確認 *
+          </h3>
+          <div class="flex items-center gap-2">
+            <button type="button" onclick="clearInlineSignature()" class="text-[11px] text-slate-500 hover:text-red-500 font-bold">清除</button>
+            <button type="button" onclick="openFullscreenSignModal()" class="text-[11px] text-indigo-600 bg-indigo-50 px-2 py-1 rounded-lg font-bold flex items-center gap-1">
+              <i data-lucide="maximize-2" class="w-3 h-3"></i> 放大簽名
+            </button>
+          </div>
+        </div>
+
+        <p class="text-[11px] text-slate-500 bg-slate-50 px-3 py-2 rounded-lg">
+          本人確認上述電池品項、數量、製造批號與點交狀態無誤，簽名即代表完成收貨確認。
+        </p>
+
+        <div class="relative w-full h-44 bg-white rounded-xl border-2 border-dashed ${
+          df.signatureData ? 'border-line' : 'border-slate-300'
+        } overflow-hidden">
+          <canvas id="inline-signature-canvas" class="signature-canvas w-full h-full block"></canvas>
+          <div id="inline-sign-placeholder" class="${
+            df.signatureData ? 'hidden' : ''
+          } pointer-events-none absolute inset-0 flex items-center justify-center text-slate-300 text-sm font-bold tracking-widest">
+            請收貨人在此空白處手寫簽名
+          </div>
+        </div>
+
+        <input type="text" value="${escapeHtml(df.note)}" oninput="state.deliveryForm.note = this.value" placeholder="交貨備註 (選填，例如：放於維修區右側、月底請款)" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs focus:outline-none focus:border-line">
+
+        <button type="button" onclick="submitB2bDelivery()" class="w-full py-3.5 bg-line hover:bg-lineDark text-white font-bold rounded-xl shadow-lg shadow-line/25 active:scale-[0.98] transition flex items-center justify-center gap-2 text-sm">
+          <i data-lucide="file-check-2" class="w-4 h-4"></i>
+          確認收貨簽收並自動扣庫存
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+// ==================== 3B. 零售掃碼銷貨 (Sales + Recycle + E-Warranty) ====================
 function renderSales() {
   const selectedBat = state.batteries.find((b) => b.id === state.salesForm.batteryId) || state.batteries[0];
   if (!selectedBat) {
@@ -1233,21 +1523,22 @@ function renderPurchase() {
   `;
 }
 
-// ==================== 5. 紀錄 / 保固查詢 / 回收清運 & 報表 ====================
+// ==================== 5. 紀錄 / B2B 簽收單 / 保固查詢 / 回收清運 & 報表 ====================
 function renderLogsHub() {
   const subTabs = [
-    { key: 'logs', label: '異動紀錄', icon: 'history' },
-    { key: 'warranties', label: '保固查詢', icon: 'shield-check' },
-    { key: 'recycle_reports', label: '清運與報表', icon: 'file-spreadsheet' },
+    { key: 'logs', label: '異動', icon: 'history' },
+    { key: 'deliveries', label: 'B2B簽收', icon: 'file-check-2' },
+    { key: 'warranties', label: '保固', icon: 'shield-check' },
+    { key: 'recycle_reports', label: '清運報表', icon: 'file-spreadsheet' },
   ];
 
   return `
     <!-- 子分頁切換 -->
-    <div class="grid grid-cols-3 gap-1.5 bg-slate-200/70 p-1 rounded-2xl mb-4">
+    <div class="grid grid-cols-4 gap-1 bg-slate-200/70 p-1 rounded-2xl mb-4">
       ${subTabs
         .map(
           (st) => `
-        <button onclick="setLogsSubTab('${st.key}')" class="py-2 px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1 transition ${
+        <button onclick="setLogsSubTab('${st.key}')" class="py-2 px-1 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1 transition ${
             state.logsSubTab === st.key ? 'bg-white text-slateDark shadow-sm' : 'text-slate-500 hover:text-slateDark'
           }">
           <i data-lucide="${st.icon}" class="w-3.5 h-3.5 ${state.logsSubTab === st.key ? 'text-line' : ''}"></i>
@@ -1258,8 +1549,93 @@ function renderLogsHub() {
     </div>
 
     ${state.logsSubTab === 'logs' ? renderLogsList() : ''}
+    ${state.logsSubTab === 'deliveries' ? renderDeliveryReceiptsLookup() : ''}
     ${state.logsSubTab === 'warranties' ? renderWarrantyLookup() : ''}
     ${state.logsSubTab === 'recycle_reports' ? renderRecycleAndReports() : ''}
+  `;
+}
+
+function renderDeliveryReceiptsLookup() {
+  const q = state.deliverySearch.trim().toLowerCase();
+  const payFilters = ['全部', '月結掛帳', '貨到收現', '匯款轉帳', '支票'];
+  const list = state.deliveryReceipts.filter((r) => {
+    const matchPay = state.deliveryPaymentFilter === '全部' || r.payment_method === state.deliveryPaymentFilter;
+    if (!matchPay) return false;
+    if (!q) return true;
+    return (
+      (r.customer_name || '').toLowerCase().includes(q) ||
+      (r.receipt_no || '').toLowerCase().includes(q) ||
+      (r.tax_id || '').toLowerCase().includes(q) ||
+      (r.phone || '').toLowerCase().includes(q)
+    );
+  });
+  const totalAmount = list.reduce((s, r) => s + Number(r.total_amount || 0), 0);
+
+  return `
+    <div class="flex gap-2 mb-3">
+      <div class="relative flex-1">
+        <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2"></i>
+        <input id="delivery-search-input" type="text"
+          value="${escapeHtml(state.deliverySearch)}"
+          oninput="handleDeliverySearch(this.value)"
+          placeholder="搜尋廠商名稱、統編或簽收單號..."
+          class="w-full bg-white pl-10 pr-3 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-line">
+      </div>
+      <button onclick="handleExport('deliveries')" class="shrink-0 bg-slateDark hover:bg-slate-800 text-white px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1 shadow-sm">
+        <i data-lucide="download" class="w-3.5 h-3.5 text-line"></i> 對帳CSV
+      </button>
+    </div>
+
+    <div class="flex gap-1.5 overflow-x-auto no-scrollbar pb-2.5 mb-2">
+      ${payFilters
+        .map(
+          (pf) => `
+        <button onclick="setDeliveryPaymentFilter('${pf}')" class="shrink-0 px-3 py-1 rounded-full text-xs font-semibold transition ${
+            state.deliveryPaymentFilter === pf ? 'bg-slateDark text-white' : 'bg-white text-slate-600 border border-slate-200'
+          }">${pf}</button>`
+        )
+        .join('')}
+    </div>
+
+    <div class="bg-slate-100 px-3 py-2 rounded-xl text-[11px] text-slate-600 flex justify-between mb-3">
+      <span>篩選共 <strong>${list.length}</strong> 筆簽收單</span>
+      <span>合計 <strong class="text-slateDark">${formatCurrency(totalAmount)}</strong></span>
+    </div>
+
+    <div class="space-y-2.5">
+      ${
+        list.length === 0
+          ? `<div class="bg-white rounded-2xl p-8 text-center text-xs text-slate-400 border border-slate-200">尚無 B2B 送貨簽收紀錄</div>`
+          : list
+              .map((r) => {
+                const items = Array.isArray(r.items) ? r.items : [];
+                const summary = items.map((it) => `${it.model}×${it.qty}`).join('、');
+                return `
+                  <div onclick="openDeliveryReceiptById('${r.id}')" class="bg-white p-3.5 rounded-2xl border border-slate-200/80 shadow-sm cursor-pointer active:scale-[0.99] transition">
+                    <div class="flex items-center justify-between mb-1">
+                      <span class="text-[10px] font-mono font-bold text-slate-400">${escapeHtml(r.receipt_no)}</span>
+                      <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700">${escapeHtml(r.payment_method)}</span>
+                    </div>
+                    <div class="flex items-center justify-between gap-2">
+                      <div class="min-w-0">
+                        <div class="text-sm font-bold text-slateDark truncate">${escapeHtml(r.customer_name)}</div>
+                        <div class="text-[11px] text-slate-500 truncate mt-0.5">${escapeHtml(summary)}</div>
+                      </div>
+                      <div class="text-right shrink-0">
+                        <div class="text-sm font-bold text-line">${formatCurrency(r.total_amount)}</div>
+                        <div class="text-[10px] text-slate-400">共 ${r.total_qty} 顆 · 點看簽名</div>
+                      </div>
+                    </div>
+                    <div class="text-[10px] text-slate-400 mt-1.5 pt-1.5 border-t border-slate-100 flex justify-between">
+                      <span>✅ 已手寫簽收${r.photo_data ? ' · 📷 附現場照' : ''}</span>
+                      <span>${formatRelativeTime(r.signed_at)} · ${escapeHtml(r.operator_name)}</span>
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')
+      }
+    </div>
   `;
 }
 
@@ -2272,7 +2648,448 @@ function handleExport(type) {
   } else if (type === 'warranties') {
     exportWarrantiesCsv(state.warranties);
     showToast('已匯出電子保固名冊 CSV', 'success');
+  } else if (type === 'deliveries') {
+    exportDeliveryReceiptsCsv(state.deliveryReceipts, isManager());
+    showToast('已匯出 B2B 送貨簽收對帳表 CSV', 'success');
   }
+}
+
+// ==================== B2B 送貨電子簽收單操作與手寫簽名板 ====================
+function goToB2bDelivery() {
+  state.salesMode = 'b2b_delivery';
+  switchTab('sales');
+}
+
+function setSalesMode(mode) {
+  if (inlineSignPad && !inlineSignPad.isEmpty()) {
+    state.deliveryForm.signatureData = inlineSignPad.toDataURL();
+  }
+  state.salesMode = mode;
+  renderCurrentTab();
+}
+
+function setDeliveryPayment(pm) {
+  if (inlineSignPad && !inlineSignPad.isEmpty()) {
+    state.deliveryForm.signatureData = inlineSignPad.toDataURL();
+  }
+  state.deliveryForm.paymentMethod = pm;
+  renderCurrentTab();
+}
+
+function addDeliveryItemRow() {
+  if (inlineSignPad && !inlineSignPad.isEmpty()) {
+    state.deliveryForm.signatureData = inlineSignPad.toDataURL();
+  }
+  const usedIds = new Set(state.deliveryForm.items.map((i) => i.batteryId));
+  const nextBat = state.batteries.find((b) => !usedIds.has(b.id)) || state.batteries[0];
+  if (!nextBat) return;
+  state.deliveryForm.items.push({ batteryId: nextBat.id, qty: 1, unitPrice: nextBat.price });
+  renderCurrentTab();
+}
+
+function removeDeliveryItemRow(idx) {
+  if (inlineSignPad && !inlineSignPad.isEmpty()) {
+    state.deliveryForm.signatureData = inlineSignPad.toDataURL();
+  }
+  if (state.deliveryForm.items.length <= 1) return;
+  state.deliveryForm.items.splice(idx, 1);
+  renderCurrentTab();
+}
+
+function updateDeliveryItem(idx, field, val) {
+  if (inlineSignPad && !inlineSignPad.isEmpty()) {
+    state.deliveryForm.signatureData = inlineSignPad.toDataURL();
+  }
+  const row = state.deliveryForm.items[idx];
+  if (!row) return;
+  if (field === 'batteryId') {
+    row.batteryId = val;
+    const bat = state.batteries.find((b) => b.id === val);
+    if (bat) row.unitPrice = bat.price;
+  } else if (field === 'qty') {
+    row.qty = Math.max(1, Number(val || 1));
+  } else if (field === 'unitPrice') {
+    row.unitPrice = Math.max(0, Number(val || 0));
+  }
+  renderCurrentTab();
+}
+
+function toggleDeliveryChecklist(key, checked) {
+  if (inlineSignPad && !inlineSignPad.isEmpty()) {
+    state.deliveryForm.signatureData = inlineSignPad.toDataURL();
+  }
+  state.deliveryForm.checklist[key] = Boolean(checked);
+  renderCurrentTab();
+}
+
+async function handleDeliveryPhotoChange(inputEl) {
+  const file = inputEl.files?.[0];
+  if (!file) return;
+  if (inlineSignPad && !inlineSignPad.isEmpty()) {
+    state.deliveryForm.signatureData = inlineSignPad.toDataURL();
+  }
+  try {
+    showToast('正在壓縮現場照片...', 'info');
+    state.deliveryForm.photoData = await compressImageFile(file);
+    showToast('已附加現場交貨照片', 'success');
+    renderCurrentTab();
+  } catch (err) {
+    showToast(`照片處理失敗：${err.message}`, 'error');
+  }
+}
+
+function clearDeliveryPhoto() {
+  if (inlineSignPad && !inlineSignPad.isEmpty()) {
+    state.deliveryForm.signatureData = inlineSignPad.toDataURL();
+  }
+  state.deliveryForm.photoData = '';
+  renderCurrentTab();
+}
+
+function mountInlineSignaturePad() {
+  const canvas = document.getElementById('inline-signature-canvas');
+  if (!canvas) return;
+  if (inlineSignPad) {
+    inlineSignPad.destroy();
+    inlineSignPad = null;
+  }
+  inlineSignPad = new SignaturePad(canvas, {
+    onChange: (hasStroke) => {
+      const ph = document.getElementById('inline-sign-placeholder');
+      if (ph) ph.classList.toggle('hidden', hasStroke);
+      if (hasStroke) {
+        state.deliveryForm.signatureData = inlineSignPad.toDataURL();
+      } else {
+        state.deliveryForm.signatureData = '';
+      }
+    },
+  });
+  if (state.deliveryForm.signatureData) {
+    inlineSignPad.loadDataUrl(state.deliveryForm.signatureData);
+  }
+}
+
+function clearInlineSignature() {
+  if (inlineSignPad) inlineSignPad.clear();
+  state.deliveryForm.signatureData = '';
+}
+
+function openFullscreenSignModal() {
+  const modal = document.getElementById('fullscreen-sign-modal');
+  modal.classList.remove('hidden');
+  window.lucide?.createIcons();
+  requestAnimationFrame(() => {
+    const canvas = document.getElementById('fullscreen-signature-canvas');
+    if (!canvas) return;
+    if (fullscreenSignPad) {
+      fullscreenSignPad.destroy();
+      fullscreenSignPad = null;
+    }
+    fullscreenSignPad = new SignaturePad(canvas, {
+      lineWidth: 3.4,
+      onChange: (hasStroke) => {
+        const ph = document.getElementById('fullscreen-sign-placeholder');
+        if (ph) ph.classList.toggle('hidden', hasStroke);
+      },
+    });
+    if (state.deliveryForm.signatureData) {
+      fullscreenSignPad.loadDataUrl(state.deliveryForm.signatureData);
+    }
+  });
+}
+
+function clearFullscreenSignature() {
+  if (fullscreenSignPad) fullscreenSignPad.clear();
+}
+
+function applyFullscreenSignature() {
+  if (!fullscreenSignPad || fullscreenSignPad.isEmpty()) {
+    showToast('請先在空白處手寫簽名', 'warning');
+    return;
+  }
+  state.deliveryForm.signatureData = fullscreenSignPad.toDataURL();
+  closeFullscreenSignModal();
+  if (inlineSignPad) {
+    inlineSignPad.loadDataUrl(state.deliveryForm.signatureData);
+  }
+  showToast('已套用客戶手寫簽名', 'success');
+}
+
+function closeFullscreenSignModal() {
+  document.getElementById('fullscreen-sign-modal').classList.add('hidden');
+  if (fullscreenSignPad) {
+    fullscreenSignPad.destroy();
+    fullscreenSignPad = null;
+  }
+}
+
+async function submitB2bDelivery() {
+  const df = state.deliveryForm;
+  const customerName = df.customerName.trim();
+  if (!customerName) {
+    showToast('請填寫收貨廠商／保修廠名稱', 'error');
+    return;
+  }
+  if (!df.items || df.items.length === 0) {
+    showToast('請至少加入 1 筆電池送貨明細', 'error');
+    return;
+  }
+
+  // 取得最新簽名並強制檢查不可空白
+  const signatureData =
+    inlineSignPad && !inlineSignPad.isEmpty() ? inlineSignPad.toDataURL() : df.signatureData;
+  if (!signatureData) {
+    showToast('請先請客戶於空白簽名區完成手寫簽名（簽名代表確認收貨）', 'error');
+    return;
+  }
+
+  // 彙整並檢查庫存是否足夠（支援同型號分列加總）
+  const qtyByBatId = {};
+  const enrichedItems = [];
+  for (const row of df.items) {
+    const bat = state.batteries.find((b) => b.id === row.batteryId);
+    if (!bat) {
+      showToast('找不到選取的電池品項', 'error');
+      return;
+    }
+    const q = Math.max(1, Number(row.qty || 1));
+    const unitPrice = Math.max(0, Number(row.unitPrice || 0));
+    qtyByBatId[bat.id] = (qtyByBatId[bat.id] || 0) + q;
+    if (qtyByBatId[bat.id] > bat.stock) {
+      showToast(`庫存不足！${bat.model} 現有 ${bat.stock} 顆，無法出貨 ${qtyByBatId[bat.id]} 顆`, 'error');
+      return;
+    }
+    enrichedItems.push({
+      battery_id: bat.id,
+      model: bat.model,
+      brand: bat.brand,
+      batch: bat.batch || '',
+      qty: q,
+      unit_price: unitPrice,
+      unit_cost: bat.cost,
+      subtotal: q * unitPrice,
+      profit: (unitPrice - bat.cost) * q,
+    });
+  }
+
+  const totalQty = enrichedItems.reduce((s, it) => s + it.qty, 0);
+  const totalAmount = enrichedItems.reduce((s, it) => s + it.subtotal, 0);
+  const totalProfit = enrichedItems.reduce((s, it) => s + it.profit, 0);
+  const receiptNo = `HLF-DLV-${formatDateYMD(new Date()).replace(/-/g, '')}-${String(Date.now()).slice(-4)}`;
+
+  try {
+    // 1. 逐品項扣除庫存並偵測低水位
+    const lowStockAlerts = [];
+    for (const [batId, deductQty] of Object.entries(qtyByBatId)) {
+      const bat = state.batteries.find((b) => b.id === batId);
+      const newStock = bat.stock - deductQty;
+      await updateBatteryFields(batId, { stock: newStock });
+      if (newStock <= bat.safety_stock) {
+        lowStockAlerts.push(`${bat.brand} ${bat.model} (剩 ${newStock} / 安全 ${bat.safety_stock})`);
+      }
+    }
+
+    // 2. 逐筆寫入銷貨異動紀錄
+    for (const it of enrichedItems) {
+      await insertLog({
+        battery_id: it.battery_id,
+        model: it.model,
+        brand: it.brand,
+        log_type: 'sales',
+        qty_change: -it.qty,
+        unit_price: it.unit_price,
+        unit_cost: it.unit_cost,
+        amount: it.subtotal,
+        profit: it.profit,
+        note: `B2B 簽收單 ${receiptNo} · ${customerName} (${df.paymentMethod})`,
+        operator_name: state.currentUser.displayName,
+        operator_role: state.currentUser.role,
+      });
+    }
+
+    // 3. 寫入 B2B 電子簽收單主檔
+    const savedReceipt = await insertDeliveryReceipt({
+      receipt_no: receiptNo,
+      customer_name: customerName,
+      contact_name: df.contactName.trim(),
+      phone: df.phone.trim(),
+      delivery_address: df.address.trim(),
+      tax_id: df.taxId.trim(),
+      payment_method: df.paymentMethod,
+      items: enrichedItems,
+      total_qty: totalQty,
+      total_amount: totalAmount,
+      total_profit: totalProfit,
+      checklist: df.checklist,
+      signature_data: signatureData,
+      photo_data: df.photoData || '',
+      signed_by: df.contactName.trim() || customerName,
+      note: df.note.trim(),
+      operator_name: state.currentUser.displayName,
+      operator_role: state.currentUser.role,
+    });
+
+    // 4. n8n 即時通知執行長（送貨簽收完成 + 低庫存警報）
+    if (state.storeConfig.lineNotifyTargetId) {
+      const itemText = enrichedItems.map((it) => `• ${it.model} × ${it.qty} (${formatCurrency(it.subtotal)})`).join('\n');
+      const alertText = lowStockAlerts.length > 0 ? `\n\n⚠️ 觸發低庫存警報：\n${lowStockAlerts.join('\n')}` : '';
+      triggerN8nEvent(state.storeConfig.n8nWebhookUrl, {
+        eventType: 'b2b_delivery_signed',
+        lineTargetId: state.storeConfig.lineNotifyTargetId,
+        message: `📦【合力發 B2B 送貨簽收完成】\n單號：${receiptNo}\n收貨廠商：${customerName}\n付款方式：${df.paymentMethod}\n明細：\n${itemText}\n總計：${totalQty} 顆 ｜ ${formatCurrency(totalAmount)}\n送貨員：${state.currentUser.displayName}${alertText}`,
+      });
+    }
+
+    // 5. 重置表單並彈出正式電子簽收單憑證
+    const firstBat = state.batteries[0];
+    state.deliveryForm = {
+      customerName: '',
+      contactName: '',
+      phone: '',
+      address: '',
+      taxId: '',
+      paymentMethod: '月結掛帳',
+      signedBy: '',
+      note: '',
+      items: firstBat ? [{ batteryId: firstBat.id, qty: 1, unitPrice: firstBat.price }] : [],
+      checklist: { noDamage: true, noLeak: true, batchChecked: true, voltageOk: true },
+      photoData: '',
+      signatureData: '',
+    };
+
+    await loadData(true);
+    showDeliveryReceiptModal(savedReceipt);
+    showToast('B2B 電子簽收單已存檔並自動扣除庫存！', 'success');
+  } catch (err) {
+    showToast(`簽收存檔失敗：${err.message}`, 'error');
+  }
+}
+
+function openDeliveryReceiptById(id) {
+  const r = state.deliveryReceipts.find((item) => item.id === id);
+  if (r) showDeliveryReceiptModal(r);
+}
+
+function showDeliveryReceiptModal(r) {
+  state.activeDeliveryReceipt = r;
+  const items = Array.isArray(r.items) ? r.items : [];
+  const cl = r.checklist || {};
+  const checks = [
+    cl.noDamage ? '✓ 外觀無破損' : '',
+    cl.noLeak ? '✓ 無漏液' : '',
+    cl.batchChecked ? '✓ 批號保固確認' : '',
+    cl.voltageOk ? '✓ 電壓正常' : '',
+  ].filter(Boolean);
+
+  const card = document.getElementById('delivery-receipt-card');
+  card.innerHTML = `
+    <div class="bg-slateDark text-white p-4">
+      <div class="flex items-center justify-between">
+        <span class="text-[10px] font-bold tracking-widest text-line uppercase">B2B 送貨電子簽收單</span>
+        <span class="text-[10px] bg-line/20 text-line font-bold px-2 py-0.5 rounded-full">已簽收確認</span>
+      </div>
+      <h3 class="text-lg font-bold mt-1">${escapeHtml(r.customer_name)}</h3>
+      <p class="text-[11px] text-slate-300 font-mono mt-0.5">單號：${escapeHtml(r.receipt_no)}</p>
+    </div>
+
+    <div class="p-4 space-y-3 text-xs">
+      <div class="grid grid-cols-2 gap-y-1.5 text-[11px] pb-2.5 border-b border-slate-100">
+        <div><span class="text-slate-400">付款方式：</span><strong class="text-slateDark">${escapeHtml(r.payment_method)}</strong></div>
+        <div><span class="text-slate-400">送貨人員：</span><strong class="text-slateDark">${escapeHtml(r.operator_name || '-')}</strong></div>
+        ${r.contact_name ? `<div><span class="text-slate-400">聯絡人：</span><span>${escapeHtml(r.contact_name)}</span></div>` : ''}
+        ${r.tax_id ? `<div><span class="text-slate-400">統一編號：</span><span class="font-mono">${escapeHtml(r.tax_id)}</span></div>` : ''}
+        ${r.phone ? `<div class="col-span-2"><span class="text-slate-400">電話：</span><span>${escapeHtml(r.phone)}</span></div>` : ''}
+        ${r.delivery_address ? `<div class="col-span-2"><span class="text-slate-400">送貨地址：</span><span>${escapeHtml(r.delivery_address)}</span></div>` : ''}
+        <div class="col-span-2"><span class="text-slate-400">簽收時間：</span><span>${new Date(r.signed_at || r.created_at).toLocaleString('zh-TW', { hour12: false })}</span></div>
+      </div>
+
+      <div>
+        <div class="text-[11px] font-bold text-slate-500 mb-1.5">電池送貨明細</div>
+        <div class="space-y-1.5">
+          ${items
+            .map(
+              (it) => `
+            <div class="flex justify-between items-center bg-slate-50 px-2.5 py-1.5 rounded-lg">
+              <div>
+                <div class="font-bold text-slateDark">${escapeHtml(it.model)} <span class="font-normal text-slate-400">${escapeHtml(it.brand)}</span></div>
+                <div class="text-[10px] text-slate-400">批號 ${escapeHtml(it.batch || '-')} · 單價 ${formatCurrency(it.unit_price)}</div>
+              </div>
+              <div class="text-right">
+                <div class="font-bold text-slateDark">× ${it.qty}</div>
+                <div class="text-[11px] font-bold text-line">${formatCurrency(it.subtotal)}</div>
+              </div>
+            </div>`
+            )
+            .join('')}
+        </div>
+        <div class="flex justify-between items-center mt-2 pt-2 border-t border-slate-200 font-bold text-sm text-slateDark">
+          <span>合計 ${r.total_qty} 顆</span>
+          <span class="text-base text-line">${formatCurrency(r.total_amount)}</span>
+        </div>
+      </div>
+
+      ${
+        checks.length > 0
+          ? `<div class="bg-line/5 border border-line/20 rounded-xl p-2.5 text-[10px] text-slate-600">
+              <strong class="text-lineDark">點交確認：</strong>${checks.join('　')}
+            </div>`
+          : ''
+      }
+
+      ${r.note ? `<div class="text-[11px] text-slate-500"><strong>備註：</strong>${escapeHtml(r.note)}</div>` : ''}
+
+      <div>
+        <div class="text-[11px] font-bold text-slate-500 mb-1">收貨人手寫簽名</div>
+        <div class="border border-slate-200 rounded-xl p-2 bg-white">
+          <img src="${r.signature_data}" alt="客戶手寫簽名" class="w-full h-28 object-contain">
+        </div>
+      </div>
+
+      ${
+        r.photo_data
+          ? `<div>
+              <div class="text-[11px] font-bold text-slate-500 mb-1">送貨現場佐證照片</div>
+              <img src="${r.photo_data}" alt="送貨現場照片" class="w-full max-h-44 object-cover rounded-xl border border-slate-200">
+            </div>`
+          : ''
+      }
+    </div>
+  `;
+  document.getElementById('delivery-receipt-modal').classList.remove('hidden');
+  window.lucide?.createIcons();
+}
+
+async function handleShareDeliveryReceipt() {
+  if (!state.activeDeliveryReceipt) return;
+  try {
+    const res = await shareDeliveryReceiptCard(state.activeDeliveryReceipt);
+    if (res.mode === 'liff_share_target_picker') {
+      showToast(res.sent ? '已透過 LINE 傳送 B2B 電子簽收單！' : '已取消分享', res.sent ? 'success' : 'info');
+    } else {
+      showToast('已複製簽收單摘要文字（於 LINE App 內將發送正式 Flex 卡片）', 'info');
+    }
+  } catch (err) {
+    showToast(`分享失敗：${err.message}`, 'error');
+  }
+}
+
+function closeDeliveryReceiptModal() {
+  document.getElementById('delivery-receipt-modal').classList.add('hidden');
+}
+
+function handleDeliverySearch(val) {
+  state.deliverySearch = val;
+  renderCurrentTab();
+  const input = document.getElementById('delivery-search-input');
+  if (input) {
+    input.focus();
+    input.setSelectionRange(val.length, val.length);
+  }
+}
+
+function setDeliveryPaymentFilter(pf) {
+  state.deliveryPaymentFilter = pf;
+  renderCurrentTab();
 }
 
 // ==================== 系統設定抽屜 (角色權限 / 供應商 / LIFF & n8n) ====================
@@ -2742,6 +3559,26 @@ Object.assign(window, {
   scrollToRecharge,
   goToRecycleSettlement,
   goToWarrantyLookup,
+  goToB2bDelivery,
+  setSalesMode,
+  setDeliveryPayment,
+  addDeliveryItemRow,
+  removeDeliveryItemRow,
+  updateDeliveryItem,
+  toggleDeliveryChecklist,
+  handleDeliveryPhotoChange,
+  clearDeliveryPhoto,
+  clearInlineSignature,
+  openFullscreenSignModal,
+  clearFullscreenSignature,
+  applyFullscreenSignature,
+  closeFullscreenSignModal,
+  submitB2bDelivery,
+  openDeliveryReceiptById,
+  handleShareDeliveryReceipt,
+  closeDeliveryReceiptModal,
+  handleDeliverySearch,
+  setDeliveryPaymentFilter,
   quickRestock,
   completeRecharge,
   handleSearch,

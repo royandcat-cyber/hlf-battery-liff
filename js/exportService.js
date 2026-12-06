@@ -98,3 +98,46 @@ export function exportWarrantiesCsv(warranties) {
 
   downloadCsv(`合力發_電子保固名冊_${getDateTag()}.csv`, headers, rows);
 }
+
+// 4. 匯出 B2B 送貨簽收月結對帳表
+export function exportDeliveryReceiptsCsv(receipts, isManager) {
+  const headers = isManager
+    ? ['簽收單號', '簽收時間', '收貨廠商', '統一編號', '聯絡人', '電話', '送貨地址', '付款方式', '送貨品項摘要', '總顆數', '應收總額', '預估毛利', '點交狀態', '送貨人員', '備註']
+    : ['簽收單號', '簽收時間', '收貨廠商', '統一編號', '聯絡人', '電話', '送貨地址', '付款方式', '送貨品項摘要', '總顆數', '應收總額', '點交狀態', '送貨人員', '備註'];
+
+  const rows = receipts.map((r) => {
+    const timeStr = new Date(r.signed_at || r.created_at).toLocaleString('zh-TW', { hour12: false });
+    const itemsSummary = (Array.isArray(r.items) ? r.items : [])
+      .map((it) => `${it.model}×${it.qty}`)
+      .join(' / ');
+    const cl = r.checklist || {};
+    const checkSummary = [
+      cl.noDamage ? '外觀正常' : '',
+      cl.noLeak ? '無漏液' : '',
+      cl.batchChecked ? '批號保固確認' : '',
+      cl.voltageOk ? '電壓正常' : '',
+    ]
+      .filter(Boolean)
+      .join('、');
+
+    const base = [
+      r.receipt_no,
+      timeStr,
+      r.customer_name,
+      r.tax_id || '',
+      r.contact_name || '',
+      r.phone || '',
+      r.delivery_address || '',
+      r.payment_method,
+      itemsSummary,
+      r.total_qty,
+      r.total_amount,
+    ];
+    if (isManager) {
+      return [...base, r.total_profit || 0, checkSummary, r.operator_name, r.note || ''];
+    }
+    return [...base, checkSummary, r.operator_name, r.note || ''];
+  });
+
+  downloadCsv(`合力發_B2B送貨簽收對帳表_${getDateTag()}.csv`, headers, rows);
+}

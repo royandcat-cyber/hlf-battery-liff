@@ -56,3 +56,29 @@
     animation: none !important;
   }
 }
+
+/* 手寫簽名板防捲動干擾 */
+.signature-canvas {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* 列印 B2B 簽收單樣式 */
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  #delivery-receipt-card,
+  #delivery-receipt-card * {
+    visibility: visible;
+  }
+  #delivery-receipt-card {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 100%;
+    box-shadow: none !important;
+    border: none !important;
+  }
+}

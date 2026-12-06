@@ -167,6 +167,58 @@
       </div>
     </div>
 
+    <!-- 4. 全螢幕放大手寫簽名 Modal -->
+    <div id="fullscreen-sign-modal" class="hidden absolute inset-0 z-50 bg-slate-950/90 flex flex-col p-4">
+      <div class="flex items-center justify-between text-white mb-3">
+        <div>
+          <h3 class="text-sm font-bold flex items-center gap-1.5">
+            <i data-lucide="pen-tool" class="w-4 h-4 text-line"></i> 客戶手寫簽收（全螢幕簽名板）
+          </h3>
+          <p class="text-[11px] text-slate-400">請於下方白色空白區簽名確認收貨</p>
+        </div>
+        <button onclick="closeFullscreenSignModal()" class="p-2 rounded-full bg-slate-800 text-slate-300 hover:text-white" aria-label="關閉全螢幕簽名">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+      <div class="flex-1 bg-white rounded-2xl border-2 border-dashed border-line/70 overflow-hidden relative shadow-2xl">
+        <canvas id="fullscreen-signature-canvas" class="signature-canvas w-full h-full block"></canvas>
+        <div id="fullscreen-sign-placeholder" class="pointer-events-none absolute inset-0 flex items-center justify-center text-slate-300 text-base font-bold tracking-widest">
+          請在此處手寫簽名
+        </div>
+      </div>
+      <div class="grid grid-cols-2 gap-2.5 mt-3">
+        <button onclick="clearFullscreenSignature()" class="py-3 bg-slate-800 text-slate-200 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5">
+          <i data-lucide="eraser" class="w-4 h-4"></i> 清除重簽
+        </button>
+        <button onclick="applyFullscreenSignature()" class="py-3 bg-line hover:bg-lineDark text-white font-bold rounded-xl text-xs shadow-lg flex items-center justify-center gap-1.5">
+          <i data-lucide="check" class="w-4 h-4"></i> 確認套用簽名
+        </button>
+      </div>
+    </div>
+
+    <!-- 5. B2B 電子簽收單正式憑證 Modal -->
+    <div id="delivery-receipt-modal" class="hidden absolute inset-0 z-50 bg-slate-900/80 backdrop-blur-xs flex items-center justify-center p-4">
+      <div class="w-full max-w-[370px] max-h-[90%] flex flex-col animate-fade-in">
+        <div class="flex items-center justify-between text-white mb-2 px-1 shrink-0">
+          <span class="text-xs font-medium flex items-center gap-1.5 text-line">
+            <i data-lucide="file-check-2" class="w-4 h-4"></i> B2B 送貨電子簽收憑證
+          </span>
+          <button onclick="closeDeliveryReceiptModal()" class="text-slate-300 hover:text-white p-1" aria-label="關閉簽收憑證">
+            <i data-lucide="x" class="w-5 h-5"></i>
+          </button>
+        </div>
+        <div id="delivery-receipt-card" class="bg-white rounded-2xl overflow-y-auto no-scrollbar shadow-2xl border border-slate-200 flex-1"></div>
+        <div class="grid grid-cols-3 gap-2 mt-3 shrink-0">
+          <button onclick="handleShareDeliveryReceipt()" class="col-span-2 py-3 bg-line hover:bg-lineDark text-white font-bold rounded-xl shadow-lg active:scale-[0.98] transition text-xs flex items-center justify-center gap-1.5">
+            <i data-lucide="share-2" class="w-4 h-4"></i> 傳送 LINE 簽收單
+          </button>
+          <button onclick="window.print()" class="py-3 bg-white text-slateDark font-bold rounded-xl shadow-lg active:scale-[0.98] transition text-xs flex items-center justify-center gap-1">
+            <i data-lucide="printer" class="w-3.5 h-3.5"></i> 列印
+          </button>
+        </div>
+      </div>
+    </div>
+
   </div>
 
   <!-- 主應用程式模組 -->

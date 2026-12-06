@@ -35,6 +35,7 @@ export async function fetchAllData() {
     settlementsRes,
     staffRes,
     settingsRes,
+    deliveriesRes,
   ] = await Promise.all([
     supabase.from('hlf_batteries').select('*').eq('is_active', true).order('sku_code', { ascending: true }),
     supabase.from('hlf_suppliers').select('*').eq('is_active', true).order('name', { ascending: true }),
@@ -43,6 +44,7 @@ export async function fetchAllData() {
     supabase.from('hlf_recycle_settlements').select('*').order('settled_at', { ascending: false }).limit(50),
     supabase.from('hlf_staff').select('*').eq('is_active', true).order('created_at', { ascending: true }),
     supabase.from('hlf_settings').select('*'),
+    supabase.from('hlf_delivery_receipts').select('*').order('signed_at', { ascending: false }).limit(100),
   ]);
 
   const errors = [
@@ -53,6 +55,7 @@ export async function fetchAllData() {
     settlementsRes.error,
     staffRes.error,
     settingsRes.error,
+    deliveriesRes.error,
   ].filter(Boolean);
 
   if (errors.length > 0) {
@@ -71,6 +74,7 @@ export async function fetchAllData() {
     warranties: warrantiesRes.data || [],
     settlements: settlementsRes.data || [],
     staff: staffRes.data || [],
+    deliveryReceipts: deliveriesRes.data || [],
     recyclePending: settingsMap.recycle_pending || { car_std: 0, car_lg: 0, moto: 0, total: 0 },
     storeConfig: {
       storeName: DEFAULT_CONFIG.storeName,
@@ -180,6 +184,17 @@ export async function insertRecycleSettlement(settlement) {
   const { data, error } = await supabase
     .from('hlf_recycle_settlements')
     .insert(settlement)
+    .select()
+    .single();
+  if (error) throw error;
+  return data;
+}
+
+// B2B 送貨電子簽收單
+export async function insertDeliveryReceipt(receiptEntry) {
+  const { data, error } = await supabase
+    .from('hlf_delivery_receipts')
+    .insert(receiptEntry)
     .select()
     .single();
   if (error) throw error;
