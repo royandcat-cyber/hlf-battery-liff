@@ -100,11 +100,19 @@ create table if not exists public.hlf_staff (
   id uuid primary key default gen_random_uuid(),
   line_user_id text unique,
   display_name text not null,
-  role text not null default 'technician' check (role in ('manager', 'technician')),
+  line_display_name text not null default '',
+  picture_url text not null default '',
+  role text not null default 'technician' check (role in ('ceo', 'manager', 'technician')),
   title text not null default '門市技師',
+  status text not null default 'approved' check (status in ('approved', 'pending', 'rejected')),
+  applied_note text not null default '',
+  reviewed_by text not null default '',
+  reviewed_at timestamptz,
   is_active boolean not null default true,
   created_at timestamptz not null default now()
 );
+
+create index if not exists idx_hlf_staff_status on public.hlf_staff(status) where is_active = true;
 
 create table if not exists public.hlf_settings (
   key text primary key,

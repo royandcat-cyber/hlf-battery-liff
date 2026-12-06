@@ -1,6 +1,7 @@
 // 合力發電池 LINE LIFF 進銷存系統 - 主程式
 import { DEFAULT_CONFIG } from './config.js';
 import {
+  fetchStoreConfigOnly,
   fetchAllData,
   upsertBattery,
   archiveBattery,
@@ -12,12 +13,18 @@ import {
   insertRecycleSettlement,
   saveSetting,
   upsertStaff,
+  submitAccessRequest,
+  reviewStaffRequest,
+  deactivateStaff,
   findStaffByLineUserId,
+  fetchCeoLineUserIds,
 } from './supabaseClient.js';
 import {
   liffState,
+  isLocalDevHost,
   initLiff,
   triggerLineLogin,
+  logoutLine,
   closeLiffWindow,
   scanBarcodeWithLiff,
   shareWarrantyCard,
@@ -42,11 +49,18 @@ const state = {
   logFilter: '全部',
   // 當前登入者
   currentUser: {
-    lineUserId: 'DEMO_MANAGER',
-    displayName: '陳店長',
-    role: 'manager', // 'manager' | 'technician'
-    title: '門市店長',
+    lineUserId: 'Uc8f292c3637e38ba199c9a7405dbf88f',
+    displayName: '合力發執行長',
+    role: 'ceo', // 'ceo' | 'manager' | 'technician'
+    title: '執行長 (CEO)',
     pictureUrl: '',
+  },
+  authGate: {
+    locked: true,
+    view: 'loading', // 'loading' | 'login' | 'not_configured' | 'apply' | 'pending' | 'rejected'
+    profile: null,
+    staffRecord: null,
+    errorText: '',
   },
   // 資料庫內容
   batteries: [],
@@ -95,8 +109,18 @@ const state = {
 };
 
 // ==================== 工具函式 ====================
+function isCeo() {
+  return state.currentUser.role === 'ceo';
+}
+
 function isManager() {
-  return state.currentUser.role === 'manager';
+  return state.currentUser.role === 'ceo' || state.currentUser.role === 'manager';
+}
+
+function getRoleMeta(role) {
+  if (role === 'ceo') return { label: '執行長', badge: 'bg-purple-100 text-purple-800', headerColor: 'text-purple-300', title: '執行長 (CEO)' };
+  if (role === 'manager') return { label: '店長', badge: 'bg-amber-100 text-amber-800', headerColor: 'text-amber-300', title: '門市店長' };
+  return { label: '技師', badge: 'bg-slate-100 text-slate-600', headerColor: 'text-line', title: '門市技師' };
 }
 
 function escapeHtml(str) {
@@ -248,17 +272,297 @@ async function loadData(silent = false) {
   }
 }
 
+// ==================== LINE 身分驗證鎖屏 (Auth Gate) ====================
+function showAuthGate(view, extra = {}) {
+  state.authGate = {
+    locked: true,
+    view,
+    profile: extra.profile || state.authGate.profile,
+    staffRecord: extra.staffRecord || null,
+    errorText: extra.errorText || '',
+  };
+  const gate = document.getElementById('auth-gate');
+  if (gate) gate.classList.remove('hidden');
+  renderAuthGate();
+}
+
+function hideAuthGate() {
+  state.authGate.locked = false;
+  const gate = document.getElementById('auth-gate');
+  if (gate) gate.classList.add('hidden');
+}
+
+function renderAuthGate() {
+  const body = document.getElementById('auth-gate-body');
+  if (!body) return;
+
+  const { view, profile, staffRecord, errorText } = state.authGate;
+  const isLocal = isLocalDevHost();
+
+  const brandHeader = `
+    <div class="text-center mb-6">
+      <div class="w-14 h-14 rounded-2xl bg-line text-white flex items-center justify-center mx-auto shadow-lg shadow-line/30 mb-3">
+        <i data-lucide="battery-charging" class="w-8 h-8"></i>
+      </div>
+      <h2 class="text-lg font-bold tracking-wide">合力發電池 進銷存系統</h2>
+      <p class="text-xs text-slate-400 mt-1">門市內部專用 · 需通過 LINE 身分驗證</p>
+    </div>
+  `;
+
+  if (view === 'loading') {
+    body.innerHTML = `
+      ${brandHeader}
+      <div class="bg-slate-800/80 border border-slate-700 rounded-2xl p-6 text-center space-y-2">
+        <i data-lucide="shield-check" class="w-7 h-7 text-line mx-auto animate-pulse"></i>
+        <p class="text-sm font-bold">正在驗證 LINE 身分與白名單權限...</p>
+      </div>
+    `;
+  } else if (view === 'login') {
+    body.innerHTML = `
+      ${brandHeader}
+      <div class="bg-slate-800/90 border border-slate-700 rounded-2xl p-5 space-y-4 text-center">
+        <div class="w-10 h-10 rounded-xl bg-line/15 text-line flex items-center justify-center mx-auto">
+          <i data-lucide="lock" class="w-5 h-5"></i>
+        </div>
+        <div>
+          <h3 class="text-sm font-bold text-white">請先登入 LINE 帳號</h3>
+          <p class="text-xs text-slate-400 mt-1 leading-relaxed">為保護門市庫存、客戶保固與進貨資料，必須登入 LINE 並通過執行長白名單審核才能進入。</p>
+        </div>
+        <button onclick="handleAuthLoginClick()" class="w-full py-3.5 bg-line hover:bg-lineDark text-white font-bold rounded-xl shadow-lg shadow-line/25 active:scale-[0.98] transition flex items-center justify-center gap-2 text-sm">
+          <i data-lucide="message-circle" class="w-4 h-4"></i>
+          使用 LINE 帳號登入
+        </button>
+        ${
+          isLocal
+            ? `<button onclick="exitLockScreenDemo()" class="w-full py-2.5 bg-slate-700 hover:bg-slate-600 text-slate-200 font-bold rounded-xl text-xs">返回本機預覽模式 (僅 localhost)</button>`
+            : ''
+        }
+      </div>
+    `;
+  } else if (view === 'not_configured') {
+    body.innerHTML = `
+      ${brandHeader}
+      <div class="bg-slate-800/90 border border-amber-500/40 rounded-2xl p-5 space-y-3 text-left">
+        <div class="flex items-center gap-2 text-amber-400 font-bold text-sm">
+          <i data-lucide="alert-triangle" class="w-5 h-5 shrink-0"></i>
+          <span>尚未完成 LINE LIFF ID 設定</span>
+        </div>
+        <p class="text-xs text-slate-300 leading-relaxed">
+          ${escapeHtml(errorText || '系統已開啟嚴格 LINE 身分驗證鎖屏，但尚未填入 LINE Developers 的 LIFF ID（格式為 200xxxxxxx-xxxxxxxx）。')}
+        </p>
+        <p class="text-[11px] text-slate-400 leading-relaxed">
+          請由執行長於本機設定頁或 Supabase 的 <code class="text-line">store_config.liffId</code> 填入正確的 LIFF ID 後重新整理即可啟用登入。
+        </p>
+        <button onclick="window.location.reload()" class="w-full py-2.5 bg-slate-700 hover:bg-slate-600 text-white font-bold rounded-xl text-xs">重新整理檢查</button>
+      </div>
+    `;
+  } else if (view === 'apply') {
+    const p = profile || { userId: '', displayName: '', pictureUrl: '' };
+    body.innerHTML = `
+      ${brandHeader}
+      <div class="bg-slate-800/90 border border-slate-700 rounded-2xl p-5 space-y-3.5">
+        <div class="flex items-center gap-3 pb-3 border-b border-slate-700">
+          ${
+            p.pictureUrl
+              ? `<img src="${escapeHtml(p.pictureUrl)}" alt="LINE 頭像" class="w-11 h-11 rounded-full border-2 border-line object-cover">`
+              : `<div class="w-11 h-11 rounded-full bg-slate-700 flex items-center justify-center text-line font-bold">${escapeHtml((p.displayName || 'L').slice(0, 1))}</div>`
+          }
+          <div class="min-w-0">
+            <div class="text-sm font-bold text-white truncate">${escapeHtml(p.displayName || 'LINE 使用者')}</div>
+            <div class="text-[10px] font-mono text-slate-400 truncate">ID: ${escapeHtml(p.userId)}</div>
+          </div>
+        </div>
+
+        <div class="bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 text-[11px] text-amber-200 leading-relaxed">
+          您的 LINE 帳號尚未在合力發員工白名單中。請填寫真實姓名送出申請，執行長審核通過後即可進入系統。
+        </div>
+
+        <div>
+          <label class="block text-xs font-bold text-slate-300 mb-1">您的真實姓名 *</label>
+          <input id="apply-name" type="text" value="${escapeHtml(p.displayName || '')}" placeholder="例如：林小強" class="w-full bg-slate-900 border border-slate-600 rounded-xl px-3 py-2.5 text-sm text-white focus:outline-none focus:border-line">
+        </div>
+
+        <div>
+          <label class="block text-xs font-bold text-slate-300 mb-1">門市 / 職稱備註 (選填)</label>
+          <input id="apply-note" type="text" placeholder="例如：台北總店技師、新報到人員" class="w-full bg-slate-900 border border-slate-600 rounded-xl px-3 py-2.5 text-sm text-white focus:outline-none focus:border-line">
+        </div>
+
+        <button onclick="handleSubmitAccessRequest()" class="w-full py-3 bg-line hover:bg-lineDark text-white font-bold rounded-xl shadow-lg text-sm flex items-center justify-center gap-1.5">
+          <i data-lucide="send" class="w-4 h-4"></i> 送出開通申請給執行長
+        </button>
+
+        <div class="flex gap-2">
+          ${
+            !isLocal
+              ? `<button onclick="logoutLine()" class="flex-1 py-2 bg-slate-700 text-slate-300 font-bold rounded-xl text-xs">登出切換帳號</button>`
+              : `<button onclick="exitLockScreenDemo()" class="flex-1 py-2 bg-slate-700 text-slate-300 font-bold rounded-xl text-xs">返回執行長預覽</button>`
+          }
+        </div>
+      </div>
+    `;
+  } else if (view === 'pending') {
+    const rec = staffRecord || {};
+    body.innerHTML = `
+      ${brandHeader}
+      <div class="bg-slate-800/90 border border-amber-500/40 rounded-2xl p-5 text-center space-y-3.5">
+        <div class="w-12 h-12 rounded-2xl bg-amber-500/15 text-amber-400 flex items-center justify-center mx-auto">
+          <i data-lucide="clock" class="w-6 h-6"></i>
+        </div>
+        <div>
+          <h3 class="text-base font-bold text-white">開通申請審核中</h3>
+          <p class="text-xs text-slate-300 mt-1.5 leading-relaxed">
+            已通知執行長審核您的 LINE 帳號，核准後您會收到 LINE 通知，屆時點下方按鈕重新整理即可進入系統。
+          </p>
+        </div>
+        <div class="bg-slate-900/80 rounded-xl p-3 text-left text-[11px] space-y-1">
+          <div class="flex justify-between"><span class="text-slate-400">申請姓名</span><span class="font-bold text-white">${escapeHtml(rec.display_name || '-')}</span></div>
+          <div class="flex justify-between gap-2"><span class="text-slate-400 shrink-0">LINE ID</span><span class="font-mono text-slate-300 truncate">${escapeHtml(rec.line_user_id || '-')}</span></div>
+        </div>
+        <button onclick="recheckAuthStatus()" class="w-full py-3 bg-line hover:bg-lineDark text-white font-bold rounded-xl text-xs">重新檢查審核狀態</button>
+        ${
+          isLocal
+            ? `<button onclick="exitLockScreenDemo()" class="w-full py-2.5 bg-slate-700 text-slate-200 font-bold rounded-xl text-xs">返回執行長畫面立即審核 (本機測試)</button>`
+            : `<button onclick="logoutLine()" class="w-full py-2.5 bg-slate-700 text-slate-300 font-bold rounded-xl text-xs">登出切換帳號</button>`
+        }
+      </div>
+    `;
+  } else if (view === 'rejected') {
+    const rec = staffRecord || {};
+    body.innerHTML = `
+      ${brandHeader}
+      <div class="bg-slate-800/90 border border-red-500/40 rounded-2xl p-5 text-center space-y-3.5">
+        <div class="w-12 h-12 rounded-2xl bg-red-500/15 text-red-400 flex items-center justify-center mx-auto">
+          <i data-lucide="shield-x" class="w-6 h-6"></i>
+        </div>
+        <div>
+          <h3 class="text-base font-bold text-white">開通申請未通過</h3>
+          <p class="text-xs text-slate-300 mt-1.5 leading-relaxed">
+            您的 LINE 帳號（${escapeHtml(rec.display_name || '')}）尚未獲得授權進入合力發進銷存系統，如有疑問請直接聯繫執行長。
+          </p>
+        </div>
+        <button onclick="showAuthGate('apply', { profile: state.authGate.profile })" class="w-full py-3 bg-slate-700 hover:bg-slate-600 text-white font-bold rounded-xl text-xs">重新填寫開通申請</button>
+      </div>
+    `;
+  }
+
+  window.lucide?.createIcons();
+}
+
+function handleAuthLoginClick() {
+  if (!triggerLineLogin()) {
+    showToast('尚未設定 LINE LIFF ID，請先完成設定', 'warning');
+  }
+}
+
+async function handleSubmitAccessRequest() {
+  const p = state.authGate.profile;
+  const displayName = document.getElementById('apply-name')?.value.trim();
+  const appliedNote = document.getElementById('apply-note')?.value.trim() || '';
+  if (!displayName) {
+    showToast('請輸入您的真實姓名', 'error');
+    return;
+  }
+  if (!p?.userId) {
+    showToast('無法取得 LINE User ID，請重新登入', 'error');
+    return;
+  }
+
+  try {
+    const rec = await submitAccessRequest({
+      lineUserId: p.userId,
+      displayName,
+      lineDisplayName: p.displayName || displayName,
+      pictureUrl: p.pictureUrl || '',
+      appliedNote,
+    });
+
+    // 即時透過 n8n 推播通知所有執行長審核
+    const ceoIds = await fetchCeoLineUserIds();
+    const targetIds = new Set(ceoIds);
+    if (state.storeConfig.lineNotifyTargetId) {
+      targetIds.add(state.storeConfig.lineNotifyTargetId);
+    }
+    const appUrl = window.location.origin + window.location.pathname;
+    targetIds.forEach((targetId) => {
+      triggerN8nEvent(state.storeConfig.n8nWebhookUrl, {
+        eventType: 'staff_access_request',
+        lineTargetId: targetId,
+        message: `🔐【合力發新員工權限申請】\n申請人：${displayName}\nLINE 暱稱：${p.displayName || '-'}\nLINE ID：${p.userId}\n備註：${appliedNote || '無'}\n\n請執行長開啟系統右上角「⚙️ 角色權限」進行審核：\n${appUrl}`,
+      });
+    });
+
+    showToast('已送出開通申請並通知執行長！', 'success');
+    showAuthGate('pending', { profile: p, staffRecord: rec });
+  } catch (err) {
+    showToast(`送出申請失敗：${err.message}`, 'error');
+  }
+}
+
+async function recheckAuthStatus() {
+  const userId = state.authGate.profile?.userId;
+  if (!userId) {
+    window.location.reload();
+    return;
+  }
+  const matched = await findStaffByLineUserId(userId);
+  if (matched && matched.status === 'approved') {
+    state.currentUser = {
+      lineUserId: matched.line_user_id,
+      displayName: matched.display_name,
+      role: matched.role,
+      title: matched.title,
+      pictureUrl: state.authGate.profile?.pictureUrl || '',
+    };
+    hideAuthGate();
+    await loadData(false);
+    showToast(`審核已通過！歡迎進入系統，${state.currentUser.displayName}`, 'success');
+  } else if (matched && matched.status === 'rejected') {
+    showAuthGate('rejected', { profile: state.authGate.profile, staffRecord: matched });
+  } else {
+    showToast('目前仍在等待執行長審核中', 'info');
+  }
+}
+
+function previewLockScreenDemo(viewType) {
+  closeBottomSheet();
+  if (viewType === 'apply') {
+    const mockId = 'U_DEMO_NEW_' + String(Date.now()).slice(-5);
+    showAuthGate('apply', {
+      profile: {
+        userId: mockId,
+        displayName: '測試新技師',
+        pictureUrl: '',
+      },
+    });
+  } else {
+    showAuthGate('login');
+  }
+}
+
+async function exitLockScreenDemo() {
+  hideAuthGate();
+  await loadData(true);
+}
+
 async function bootstrap() {
   updateNavUI();
-  await loadData(false);
+  showAuthGate('loading');
 
-  // 初始化 LINE LIFF（讀取 Supabase 中儲存的 LIFF ID 或預設值）
+  try {
+    // 1. 驗證前只讀取公開 store_config（不預載任何庫存或銷貨資料）
+    state.storeConfig = await fetchStoreConfigOnly();
+  } catch (err) {
+    console.warn('[Auth] fetchStoreConfigOnly failed:', err);
+  }
+
+  // 2. 初始化 LINE LIFF
   const liffId = state.storeConfig.liffId || DEFAULT_CONFIG.defaultLiffId;
   await initLiff(liffId);
 
+  // 3. 嚴格身分閘門判斷
   if (liffState.mode === 'liff_live' && liffState.profile) {
     const matched = await findStaffByLineUserId(liffState.profile.userId);
-    if (matched) {
+    if (matched && matched.status === 'approved') {
       state.currentUser = {
         lineUserId: matched.line_user_id,
         displayName: matched.display_name,
@@ -266,21 +570,37 @@ async function bootstrap() {
         title: matched.title,
         pictureUrl: liffState.profile.pictureUrl || '',
       };
-    } else {
-      // 尚未登錄於員工白名單者預設以技師權限進入（隱藏進貨成本）
-      state.currentUser = {
-        lineUserId: liffState.profile.userId,
-        displayName: liffState.profile.displayName,
-        role: 'technician',
-        title: 'LINE 技師（未綁定店長權限）',
-        pictureUrl: liffState.profile.pictureUrl || '',
-      };
+      hideAuthGate();
+      await loadData(false);
+      showToast(`歡迎回來，${state.currentUser.displayName}`, 'info');
+      return;
     }
-    showToast(`歡迎回來，${state.currentUser.displayName}`, 'info');
+    if (matched && matched.status === 'pending') {
+      showAuthGate('pending', { profile: liffState.profile, staffRecord: matched });
+      return;
+    }
+    if (matched && matched.status === 'rejected') {
+      showAuthGate('rejected', { profile: liffState.profile, staffRecord: matched });
+      return;
+    }
+    // 查無白名單紀錄 → 顯示自助申請表單
+    showAuthGate('apply', { profile: liffState.profile });
+    return;
   }
 
-  updateHeaderUI();
-  renderCurrentTab();
+  if (liffState.mode === 'unauthenticated') {
+    showAuthGate('login');
+    return;
+  }
+
+  if (liffState.mode === 'not_configured' || liffState.mode === 'init_error') {
+    showAuthGate('not_configured', { errorText: liffState.errorMessage });
+    return;
+  }
+
+  // 4. 僅本機 localhost 開發環境放行進入預覽模式（預設以執行長身分）
+  hideAuthGate();
+  await loadData(false);
 }
 
 // ==================== 頂部列與導覽列 ====================
@@ -290,14 +610,24 @@ function updateHeaderUI() {
   const syncDot = document.getElementById('header-sync-dot');
 
   if (userEl) {
-    const roleLabel = isManager() ? '店長權限' : '技師權限';
-    const roleColor = isManager() ? 'text-amber-300' : 'text-line';
+    const meta = getRoleMeta(state.currentUser.role);
     userEl.innerHTML = `
       <span class="w-1.5 h-1.5 rounded-full ${state.syncing ? 'bg-amber-400 animate-pulse' : 'bg-line'} inline-block"></span>
       <span>${escapeHtml(state.currentUser.displayName)}</span>
       <span class="text-slate-500">·</span>
-      <span class="${roleColor} font-semibold">${roleLabel}</span>
+      <span class="${meta.headerColor} font-semibold">${meta.label}權限</span>
     `;
+  }
+
+  const pendingBadge = document.getElementById('pending-badge');
+  if (pendingBadge) {
+    const pendingCount = state.staff.filter((s) => s.status === 'pending').length;
+    if (isCeo() && pendingCount > 0) {
+      pendingBadge.textContent = String(pendingCount);
+      pendingBadge.classList.remove('hidden');
+    } else {
+      pendingBadge.classList.add('hidden');
+    }
   }
 
   if (modeBadge) {
@@ -396,8 +726,8 @@ function renderDashboard() {
         <span>在架總計 <strong class="text-slateDark">${totalStockUnits}</strong> 顆</span>
       </div>
       <button onclick="openSettingsSheet('role')" class="text-slate-500 hover:text-slateDark font-semibold flex items-center gap-1">
-        <i data-lucide="shield-check" class="w-3.5 h-3.5 ${isManager() ? 'text-amber-500' : 'text-line'}"></i>
-        ${isManager() ? '店長' : '技師'}
+        <i data-lucide="shield-check" class="w-3.5 h-3.5 ${isCeo() ? 'text-purple-600' : isManager() ? 'text-amber-500' : 'text-line'}"></i>
+        ${getRoleMeta(state.currentUser.role).label}
       </button>
     </div>
 
@@ -1995,74 +2325,117 @@ function switchSettingsSubTab(tab) {
 
 function renderRoleSettings() {
   const isLive = liffState.mode === 'liff_live';
+  const pendingStaff = state.staff.filter((s) => s.status === 'pending');
+  const approvedStaff = state.staff.filter((s) => s.status === 'approved' || !s.status);
+
   return `
     <div class="space-y-3 text-xs">
       ${
-        !isLive
-          ? `<div class="bg-slate-50 p-3 rounded-xl border border-slate-200">
-              <div class="font-bold text-slateDark mb-2">快速切換操作角色（僅瀏覽器預覽模式可用）</div>
-              <div class="grid grid-cols-2 gap-2">
-                <button onclick="switchDemoRole('manager')" class="p-2.5 rounded-xl border text-left transition ${
-                  isManager() ? 'bg-amber-50 border-amber-400 text-amber-900' : 'bg-white border-slate-200 text-slate-600'
-                }">
-                  <div class="font-bold">👑 陳店長 (Manager)</div>
-                  <div class="text-[10px] opacity-80 mt-0.5">可看成本、毛利、下架與完整報表</div>
-                </button>
-                <button onclick="switchDemoRole('technician')" class="p-2.5 rounded-xl border text-left transition ${
-                  !isManager() ? 'bg-line/10 border-line text-slateDark' : 'bg-white border-slate-200 text-slate-600'
-                }">
-                  <div class="font-bold">🔧 王技師 (Tech)</div>
-                  <div class="text-[10px] opacity-80 mt-0.5">隱藏進貨成本與毛利，專注門市作業</div>
-                </button>
+        !isLive && isLocalDevHost()
+          ? `<div class="bg-slate-50 p-3 rounded-xl border border-slate-200 space-y-2">
+              <div class="font-bold text-slateDark">本機測試模式：切換三級角色預覽</div>
+              <div class="grid grid-cols-3 gap-1.5">
+                <button onclick="switchDemoRole('ceo')" class="p-2 rounded-xl border text-center transition ${
+                  isCeo() ? 'bg-purple-50 border-purple-400 text-purple-900 font-bold' : 'bg-white border-slate-200 text-slate-600'
+                }">👑 執行長</button>
+                <button onclick="switchDemoRole('manager')" class="p-2 rounded-xl border text-center transition ${
+                  state.currentUser.role === 'manager' ? 'bg-amber-50 border-amber-400 text-amber-900 font-bold' : 'bg-white border-slate-200 text-slate-600'
+                }">🏪 店長</button>
+                <button onclick="switchDemoRole('technician')" class="p-2 rounded-xl border text-center transition ${
+                  state.currentUser.role === 'technician' ? 'bg-line/10 border-line text-slateDark font-bold' : 'bg-white border-slate-200 text-slate-600'
+                }">🔧 技師</button>
+              </div>
+              <div class="grid grid-cols-2 gap-1.5 pt-1">
+                <button onclick="previewLockScreenDemo('login')" class="py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold rounded-lg text-[11px]">預覽登入鎖屏</button>
+                <button onclick="previewLockScreenDemo('apply')" class="py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold rounded-lg text-[11px]">模擬新員工申請</button>
               </div>
             </div>`
-          : `<div class="bg-slate-50 p-3 rounded-xl border border-slate-200 text-slate-600">
-              目前為 <strong>LINE LIFF 實機登入模式</strong>，角色由系統白名單自動判定。
+          : `<div class="bg-slate-50 p-3 rounded-xl border border-slate-200 text-slate-600 flex items-center justify-between">
+              <span>目前身分：<strong>${escapeHtml(state.currentUser.displayName)} (${getRoleMeta(state.currentUser.role).label})</strong></span>
+              <button onclick="logoutLine()" class="text-[11px] text-slate-500 underline font-semibold">登出</button>
             </div>`
       }
 
       ${
-        liffState.profile
-          ? `<div class="bg-line/5 border border-line/30 p-3 rounded-xl">
-              <div class="font-bold text-slateDark">您的實機 LINE User ID：</div>
-              <div class="font-mono text-[11px] text-slate-600 break-all mt-1">${escapeHtml(liffState.profile.userId)}</div>
+        isCeo()
+          ? `<div class="bg-purple-50/70 border border-purple-200 p-3 rounded-xl space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="font-bold text-purple-900 flex items-center gap-1">
+                  <i data-lucide="user-check" class="w-4 h-4 text-purple-600"></i> 執行長專屬：待審核開通申請 (${pendingStaff.length})
+                </span>
+              </div>
+              ${
+                pendingStaff.length === 0
+                  ? `<p class="text-[11px] text-purple-700/70 py-1">目前沒有待審核的新員工申請。</p>`
+                  : pendingStaff
+                      .map(
+                        (req) => `
+                    <div class="bg-white p-3 rounded-xl border border-purple-200 space-y-2">
+                      <div>
+                        <div class="font-bold text-slateDark text-xs">${escapeHtml(req.display_name)} <span class="text-[10px] font-normal text-slate-400">(LINE: ${escapeHtml(req.line_display_name || '-')})</span></div>
+                        <div class="text-[10px] font-mono text-slate-500 break-all mt-0.5">ID: ${escapeHtml(req.line_user_id)}</div>
+                        ${req.applied_note ? `<div class="text-[11px] text-slate-600 mt-1">備註：${escapeHtml(req.applied_note)}</div>` : ''}
+                      </div>
+                      <div class="grid grid-cols-3 gap-1.5">
+                        <button onclick="handleReviewStaff('${req.id}', 'approved', 'manager')" class="py-1.5 bg-amber-500 hover:bg-amber-600 text-white font-bold rounded-lg text-[11px]">核准為店長</button>
+                        <button onclick="handleReviewStaff('${req.id}', 'approved', 'technician')" class="py-1.5 bg-line hover:bg-lineDark text-white font-bold rounded-lg text-[11px]">核准為技師</button>
+                        <button onclick="handleReviewStaff('${req.id}', 'rejected', 'technician')" class="py-1.5 bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 font-bold rounded-lg text-[11px]">駁回</button>
+                      </div>
+                    </div>`
+                      )
+                      .join('')
+              }
             </div>`
-          : ''
+          : `<div class="bg-slate-50 p-3 rounded-xl border border-slate-200 text-[11px] text-slate-500 flex items-center gap-2">
+              <i data-lucide="shield" class="w-4 h-4 text-slate-400 shrink-0"></i>
+              員工開通審核與權限變更僅限「執行長 (CEO)」操作。
+            </div>`
       }
 
       <div>
-        <div class="font-bold text-slateDark mb-2">員工白名單 (${state.staff.length})</div>
+        <div class="font-bold text-slateDark mb-2">已核准員工白名單 (${approvedStaff.length})</div>
         <div class="space-y-1.5 mb-3">
-          ${state.staff
-            .map(
-              (st) => `
-            <div class="flex items-center justify-between bg-white p-2.5 rounded-xl border border-slate-200">
-              <div>
-                <div class="font-bold text-slateDark">${escapeHtml(st.display_name)} <span class="text-[10px] font-normal text-slate-400">${escapeHtml(st.title)}</span></div>
-                <div class="text-[10px] font-mono text-slate-400">${escapeHtml(st.line_user_id || '-')}</div>
-              </div>
-              <button onclick="toggleStaffRole('${st.id}', '${st.role === 'manager' ? 'technician' : 'manager'}')" class="px-2.5 py-1 rounded-lg text-[10px] font-bold ${
-                st.role === 'manager' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'
-              }">
-                ${st.role === 'manager' ? '店長' : '技師'} ↻
-              </button>
-            </div>`
-            )
+          ${approvedStaff
+            .map((st) => {
+              const meta = getRoleMeta(st.role);
+              const nextRole = st.role === 'technician' ? 'manager' : st.role === 'manager' ? 'ceo' : 'technician';
+              const isSelf = st.line_user_id === state.currentUser.lineUserId;
+              return `
+                <div class="flex items-center justify-between bg-white p-2.5 rounded-xl border border-slate-200 gap-2">
+                  <div class="min-w-0">
+                    <div class="font-bold text-slateDark truncate">${escapeHtml(st.display_name)} <span class="text-[10px] font-normal text-slate-400">${escapeHtml(st.title)}</span></div>
+                    <div class="text-[10px] font-mono text-slate-400 truncate">${escapeHtml(st.line_user_id || '-')}</div>
+                  </div>
+                  <div class="flex items-center gap-1 shrink-0">
+                    ${
+                      isCeo() && !isSelf
+                        ? `<button onclick="toggleStaffRole('${st.id}', '${nextRole}')" class="px-2 py-1 rounded-lg text-[10px] font-bold ${meta.badge}">${meta.label} ↻</button>
+                           <button onclick="handleDeactivateStaff('${st.id}', '${escapeHtml(st.display_name)}')" class="px-1.5 py-1 rounded-lg text-[10px] font-bold bg-red-50 text-red-500">移除</button>`
+                        : `<span class="px-2 py-1 rounded-lg text-[10px] font-bold ${meta.badge}">${meta.label}</span>`
+                    }
+                  </div>
+                </div>`;
+            })
             .join('')}
         </div>
 
-        <div class="bg-slate-50 p-3 rounded-xl border border-slate-200 space-y-2">
-          <div class="font-bold text-slateDark">新增員工 LINE 帳號綁定</div>
-          <div class="grid grid-cols-2 gap-2">
-            <input id="staff-name" type="text" placeholder="姓名 (如：林技師)" class="bg-white border border-slate-200 rounded-lg px-2.5 py-1.5">
-            <select id="staff-role" class="bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 font-semibold">
-              <option value="technician">技師 (隱藏成本)</option>
-              <option value="manager">店長 (完整權限)</option>
-            </select>
-          </div>
-          <input id="staff-line-id" type="text" placeholder="LINE User ID (Uxxxxxxxx...)" value="${escapeHtml(liffState.profile?.userId || '')}" class="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 font-mono">
-          <button onclick="submitAddStaff()" class="w-full py-2 bg-slateDark text-white font-bold rounded-lg">新增員工權限</button>
-        </div>
+        ${
+          isCeo()
+            ? `<div class="bg-slate-50 p-3 rounded-xl border border-slate-200 space-y-2">
+                <div class="font-bold text-slateDark">手動新增員工 LINE 白名單</div>
+                <div class="grid grid-cols-2 gap-2">
+                  <input id="staff-name" type="text" placeholder="姓名 (如：林技師)" class="bg-white border border-slate-200 rounded-lg px-2.5 py-1.5">
+                  <select id="staff-role" class="bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 font-semibold">
+                    <option value="technician">技師 (隱藏成本)</option>
+                    <option value="manager">店長 (可看成本毛利)</option>
+                    <option value="ceo">執行長 (最高審核權)</option>
+                  </select>
+                </div>
+                <input id="staff-line-id" type="text" placeholder="LINE User ID (Uxxxxxxxx...)" class="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 font-mono">
+                <button onclick="submitAddStaff()" class="w-full py-2 bg-slateDark text-white font-bold rounded-lg">直接加入白名單</button>
+              </div>`
+            : ''
+        }
       </div>
     </div>
   `;
@@ -2141,7 +2514,15 @@ function renderIntegrationSettings() {
 }
 
 function switchDemoRole(role) {
-  if (role === 'manager') {
+  if (role === 'ceo') {
+    state.currentUser = {
+      lineUserId: 'Uc8f292c3637e38ba199c9a7405dbf88f',
+      displayName: '合力發執行長',
+      role: 'ceo',
+      title: '執行長 (CEO)',
+      pictureUrl: '',
+    };
+  } else if (role === 'manager') {
     state.currentUser = {
       lineUserId: 'DEMO_MANAGER',
       displayName: '陳店長',
@@ -2161,17 +2542,75 @@ function switchDemoRole(role) {
   updateHeaderUI();
   renderCurrentTab();
   renderSettingsSheet();
-  showToast(`已切換為「${state.currentUser.displayName}」(${role === 'manager' ? '店長權限' : '技師權限'})`, 'info');
+  showToast(`已切換為「${state.currentUser.displayName}」(${getRoleMeta(role).label}權限)`, 'info');
+}
+
+async function handleReviewStaff(staffId, status, role) {
+  if (!isCeo()) {
+    showToast('僅執行長權限可審核開通申請', 'error');
+    return;
+  }
+  const target = state.staff.find((s) => s.id === staffId);
+  if (!target) return;
+  const meta = getRoleMeta(role);
+
+  try {
+    await reviewStaffRequest(staffId, {
+      status,
+      role,
+      title: status === 'approved' ? meta.title : '申請未通過',
+      reviewedBy: state.currentUser.displayName,
+    });
+
+    // 若對象為真實 LINE User ID，透過 n8n 推播審核結果給申請人
+    if (target.line_user_id && target.line_user_id.startsWith('U')) {
+      const msg =
+        status === 'approved'
+          ? `✅【合力發進銷存權限已開通】\n${target.display_name} 您好，執行長已核准您的存取申請！\n核定角色：${meta.label}\n現在重新整理即可進入系統作業。`
+          : `❌【合力發進銷存申請未通過】\n${target.display_name} 您好，您的系統存取申請未通過審核，如有疑問請直接聯繫執行長。`;
+      triggerN8nEvent(state.storeConfig.n8nWebhookUrl, {
+        eventType: 'staff_review_result',
+        lineTargetId: target.line_user_id,
+        message: msg,
+      });
+    }
+
+    showToast(
+      status === 'approved' ? `已核准 ${target.display_name} 為「${meta.label}」` : `已駁回 ${target.display_name} 的申請`,
+      status === 'approved' ? 'success' : 'info'
+    );
+    await loadData(true);
+    renderSettingsSheet();
+  } catch (err) {
+    showToast(`審核失敗：${err.message}`, 'error');
+  }
+}
+
+async function handleDeactivateStaff(staffId, name) {
+  if (!isCeo()) {
+    showToast('僅執行長權限可移除員工白名單', 'error');
+    return;
+  }
+  if (!confirm(`確定要移除「${name}」的系統存取權限嗎？`)) return;
+  try {
+    await deactivateStaff(staffId);
+    showToast(`已移除 ${name} 的存取權限`, 'info');
+    await loadData(true);
+    renderSettingsSheet();
+  } catch (err) {
+    showToast(`移除失敗：${err.message}`, 'error');
+  }
 }
 
 async function toggleStaffRole(staffId, newRole) {
-  if (!isManager()) {
-    showToast('僅店長權限可變更員工角色', 'error');
+  if (!isCeo()) {
+    showToast('僅執行長權限可變更員工角色', 'error');
     return;
   }
+  const meta = getRoleMeta(newRole);
   try {
-    await upsertStaff({ id: staffId, role: newRole, title: newRole === 'manager' ? '門市店長' : '門市倉管技師' });
-    showToast('已更新員工權限', 'success');
+    await upsertStaff({ id: staffId, role: newRole, title: meta.title, status: 'approved' });
+    showToast(`已更新員工權限為「${meta.label}」`, 'success');
     await loadData(true);
     renderSettingsSheet();
   } catch (err) {
@@ -2180,8 +2619,8 @@ async function toggleStaffRole(staffId, newRole) {
 }
 
 async function submitAddStaff() {
-  if (!isManager()) {
-    showToast('僅店長權限可新增員工帳號', 'error');
+  if (!isCeo()) {
+    showToast('僅執行長權限可新增員工帳號', 'error');
     return;
   }
   const display_name = document.getElementById('staff-name').value.trim();
@@ -2191,14 +2630,18 @@ async function submitAddStaff() {
     showToast('請填寫姓名與 LINE User ID', 'error');
     return;
   }
+  const meta = getRoleMeta(role);
   try {
     await upsertStaff({
       display_name,
+      line_display_name: display_name,
       role,
       line_user_id,
-      title: role === 'manager' ? '門市店長' : '門市技師',
+      title: meta.title,
+      status: 'approved',
+      is_active: true,
     });
-    showToast(`已新增 ${display_name} 權限`, 'success');
+    showToast(`已將 ${display_name} 加入白名單 (${meta.label})`, 'success');
     await loadData(true);
     renderSettingsSheet();
   } catch (err) {
@@ -2238,13 +2681,18 @@ async function handleArchiveSupplier(id) {
 }
 
 async function submitIntegrationSettings() {
-  if (!isManager()) {
-    showToast('僅店長權限可修改系統整合設定', 'error');
+  if (!isCeo()) {
+    showToast('僅執行長權限可修改系統整合設定', 'error');
+    return;
+  }
+  const liffIdVal = document.getElementById('cfg-liff-id').value.trim();
+  if (liffIdVal && /^U[0-9a-fA-F]{32}$/.test(liffIdVal)) {
+    showToast('這看起來是 LINE User ID（U開頭），請改填 LINE LIFF ID（格式 200xxxxxxx-xxxxxxxx）', 'error');
     return;
   }
   const newConfig = {
     ...state.storeConfig,
-    liffId: document.getElementById('cfg-liff-id').value.trim(),
+    liffId: liffIdVal,
     n8nWebhookUrl: document.getElementById('cfg-webhook-url').value.trim(),
     lineNotifyTargetId: document.getElementById('cfg-line-target').value.trim(),
   };
@@ -2321,6 +2769,8 @@ Object.assign(window, {
   openSettingsSheet,
   switchSettingsSubTab,
   switchDemoRole,
+  handleReviewStaff,
+  handleDeactivateStaff,
   toggleStaffRole,
   submitAddStaff,
   submitAddSupplier,
@@ -2328,6 +2778,13 @@ Object.assign(window, {
   submitIntegrationSettings,
   testN8nWebhook,
   triggerLineLogin,
+  logoutLine,
+  handleAuthLoginClick,
+  handleSubmitAccessRequest,
+  recheckAuthStatus,
+  previewLockScreenDemo,
+  exitLockScreenDemo,
+  showAuthGate,
   closeBottomSheet,
   handleCloseWindow,
 });

@@ -1,20 +1,35 @@
-// LINE LIFF SDK 整合服務（支援實機登入、scanCodeV2 掃碼、shareTargetPicker 發送電子保固卡 Flex Message，以及瀏覽器離線模擬降級）
+// LINE LIFF SDK 整合服務（支援強制登入驗證、scanCodeV2 掃碼、shareTargetPicker 發送電子保固卡 Flex Message）
 
 export const liffState = {
   initialized: false,
   isInClient: false,
   isLoggedIn: false,
-  mode: 'browser_mock', // 'liff_live' | 'browser_mock'
+  mode: 'browser_mock', // 'liff_live' | 'unauthenticated' | 'not_configured' | 'init_error' | 'browser_mock'
   profile: null,
   liffId: '',
+  errorMessage: '',
 };
+
+export function isLocalDevHost() {
+  const h = window.location.hostname;
+  return h === 'localhost' || h === '127.0.0.1';
+}
 
 export async function initLiff(liffId) {
   liffState.liffId = (liffId || '').trim();
+  liffState.errorMessage = '';
 
-  if (!liffState.liffId || typeof window.liff === 'undefined') {
-    liffState.mode = 'browser_mock';
+  // 本機預覽且未設定 LIFF ID 時，使用本機開發模式
+  if (!liffState.liffId) {
     liffState.initialized = true;
+    liffState.mode = isLocalDevHost() ? 'browser_mock' : 'not_configured';
+    return liffState;
+  }
+
+  if (typeof window.liff === 'undefined') {
+    liffState.initialized = true;
+    liffState.mode = isLocalDevHost() ? 'browser_mock' : 'init_error';
+    liffState.errorMessage = '無法載入 LINE LIFF SDK，請檢查網路連線';
     return liffState;
   }
 
@@ -28,24 +43,38 @@ export async function initLiff(liffId) {
       liffState.profile = await window.liff.getProfile();
       liffState.mode = 'liff_live';
     } else if (liffState.isInClient) {
+      // 在 LINE App 內直接觸發登入
       window.liff.login();
+      liffState.mode = 'unauthenticated';
     } else {
-      // 外部瀏覽器但有填 LIFF ID：保留模擬模式並允許手動觸發 LINE 登入
-      liffState.mode = 'browser_mock';
+      // 外部瀏覽器未登入：正式環境進入鎖屏等待點擊登入，本機環境允許預覽
+      liffState.mode = isLocalDevHost() ? 'browser_mock' : 'unauthenticated';
     }
   } catch (err) {
-    console.warn('[LIFF] init fallback to browser mock:', err);
-    liffState.mode = 'browser_mock';
+    console.warn('[LIFF] init error:', err);
     liffState.initialized = true;
+    liffState.errorMessage = err?.message || 'LIFF 初始化失敗，請確認 LIFF ID 與 Endpoint URL 設定是否正確';
+    liffState.mode = isLocalDevHost() ? 'browser_mock' : 'init_error';
   }
 
   return liffState;
 }
 
 export function triggerLineLogin() {
-  if (typeof window.liff !== 'undefined' && liffState.liffId && !window.liff.isLoggedIn()) {
-    window.liff.login();
+  if (typeof window.liff !== 'undefined' && liffState.liffId) {
+    window.liff.login({ redirectUri: window.location.href });
+    return true;
   }
+  return false;
+}
+
+export function logoutLine() {
+  if (typeof window.liff !== 'undefined' && liffState.initialized && window.liff.isLoggedIn()) {
+    window.liff.logout();
+    window.location.reload();
+    return true;
+  }
+  return false;
 }
 
 export function closeLiffWindow() {
@@ -96,20 +125,8 @@ export function buildWarrantyFlexMessage(data) {
             type: 'box',
             layout: 'horizontal',
             contents: [
-              {
-                type: 'text',
-                text: '電子保固憑證',
-                color: '#06C755',
-                size: 'xs',
-                weight: 'bold',
-              },
-              {
-                type: 'text',
-                text: '合力發電池',
-                color: '#CBD5E1',
-                size: 'xs',
-                align: 'end',
-              },
+              { type: 'text', text: '電子保固憑證', color: '#06C755', size: 'xs', weight: 'bold' },
+              { type: 'text', text: '合力發電池', color: '#CBD5E1', size: 'xs', align: 'end' },
             ],
           },
           {
@@ -188,7 +205,6 @@ export async function shareWarrantyCard(warrantyData) {
     return { sent: Boolean(res), mode: 'liff_share_target_picker' };
   }
 
-  // 瀏覽器環境：複製純文字保固卡到剪貼簿
   const plainText = [
     `🔋【合力發電池 電子保固憑證】`,
     `保固單號：${warrantyData.warranty_no}`,

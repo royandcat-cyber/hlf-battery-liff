@@ -56,8 +56,9 @@
         <button onclick="loadData(true)" class="p-2 rounded-full hover:bg-slate-700/80 active:scale-95 transition text-slate-300 hover:text-white" aria-label="重新整理" title="重新同步雲端資料">
           <i id="header-sync-dot" data-lucide="refresh-cw" class="w-4 h-4"></i>
         </button>
-        <button onclick="openSettingsSheet('role')" class="p-2 rounded-full hover:bg-slate-700/80 active:scale-95 transition text-slate-300 hover:text-white" aria-label="系統設定" title="權限、供應商與整合設定">
+        <button onclick="openSettingsSheet('role')" class="relative p-2 rounded-full hover:bg-slate-700/80 active:scale-95 transition text-slate-300 hover:text-white" aria-label="系統設定" title="權限、供應商與整合設定">
           <i data-lucide="settings" class="w-4 h-4"></i>
+          <span id="pending-badge" class="hidden absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center shadow">0</span>
         </button>
         <button onclick="handleCloseWindow()" class="p-2 rounded-full hover:bg-slate-700/80 active:scale-95 transition text-slate-300 hover:text-white" aria-label="關閉">
           <i data-lucide="x" class="w-4 h-4"></i>
@@ -100,6 +101,19 @@
     </nav>
 
     <!-- ==================== 互動彈窗與抽屜 ==================== -->
+
+    <!-- 0. LINE 身分驗證鎖屏層 (未通過白名單前完全遮蔽系統內容) -->
+    <div id="auth-gate" class="absolute inset-0 z-[45] bg-slate-900 text-white flex flex-col items-center justify-center p-6 overflow-y-auto no-scrollbar">
+      <div id="auth-gate-body" class="w-full max-w-[340px]">
+        <div class="flex flex-col items-center text-center gap-3 py-12">
+          <div class="w-12 h-12 rounded-2xl bg-line/20 text-line flex items-center justify-center animate-pulse">
+            <i data-lucide="shield-check" class="w-7 h-7"></i>
+          </div>
+          <p class="text-sm font-bold">正在驗證 LINE 身分權限...</p>
+          <p class="text-xs text-slate-400">合力發電池 進銷存系統</p>
+        </div>
+      </div>
+    </div>
 
     <!-- 1. 共用底部抽屜 (快速盤點 / 新增編輯品項 / 系統設定) -->
     <div id="bottom-sheet" onclick="if(event.target === this) closeBottomSheet()" class="hidden absolute inset-0 z-40 bg-slate-900/60 backdrop-blur-[2px] flex items-end">
