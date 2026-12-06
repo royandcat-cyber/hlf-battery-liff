@@ -102,7 +102,7 @@ create table if not exists public.hlf_staff (
   display_name text not null,
   line_display_name text not null default '',
   picture_url text not null default '',
-  role text not null default 'technician' check (role in ('ceo', 'manager', 'technician')),
+  role text not null default 'technician' check (role in ('ceo', 'manager', 'technician', 'partner')),
   title text not null default '門市技師',
   status text not null default 'approved' check (status in ('approved', 'pending', 'rejected')),
   applied_note text not null default '',
@@ -147,3 +147,28 @@ create table if not exists public.hlf_delivery_receipts (
 create index if not exists idx_hlf_delivery_signed_at on public.hlf_delivery_receipts(signed_at desc);
 create index if not exists idx_hlf_delivery_customer on public.hlf_delivery_receipts(customer_name);
 create index if not exists idx_hlf_delivery_payment on public.hlf_delivery_receipts(payment_method);
+
+-- 資安與權限審核異常稽核紀錄（僅限後端 service_role 讀寫）
+create table if not exists public.hlf_security_audit_logs (
+  id uuid primary key default gen_random_uuid(),
+  event_type text not null,
+  actor_line_user_id text not null default '',
+  actor_name text not null default '',
+  target_line_user_id text not null default '',
+  target_name text not null default '',
+  requested_action text not null default '',
+  requested_role text not null default '',
+  result text not null check (result in ('allowed', 'blocked', 'error')),
+  reason text not null default '',
+  raw_metadata jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_hlf_sec_audit_created_at on public.hlf_security_audit_logs(created_at desc);
+create index if not exists idx_hlf_sec_audit_event_type on public.hlf_security_audit_logs(event_type);
+create index if not exists idx_hlf_sec_audit_actor on public.hlf_security_audit_logs(actor_line_user_id);
+
+alter table public.hlf_security_audit_logs enable row level security;
+alter table public.hlf_security_audit_logs force row level security;
+revoke all on public.hlf_security_audit_logs from anon, authenticated, public;
+grant all on public.hlf_security_audit_logs to service_role;

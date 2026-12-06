@@ -151,8 +151,9 @@ function isManager() {
 
 function getRoleMeta(role) {
   if (role === 'ceo') return { label: '執行長', badge: 'bg-purple-100 text-purple-800', headerColor: 'text-purple-300', title: '執行長 (CEO)' };
-  if (role === 'manager') return { label: '店長', badge: 'bg-amber-100 text-amber-800', headerColor: 'text-amber-300', title: '門市店長' };
-  return { label: '技師', badge: 'bg-slate-100 text-slate-600', headerColor: 'text-line', title: '門市技師' };
+  if (role === 'manager') return { label: '店長', badge: 'bg-amber-100 text-amber-800', headerColor: 'text-amber-300', title: '門市店長 (MANAGER)' };
+  if (role === 'partner') return { label: '合作廠商', badge: 'bg-blue-100 text-blue-800', headerColor: 'text-blue-300', title: '合作廠商 (PARTNER)' };
+  return { label: '門市人員', badge: 'bg-emerald-100 text-emerald-700', headerColor: 'text-line', title: '門市人員 (STAFF)' };
 }
 
 function escapeHtml(str) {
@@ -524,7 +525,13 @@ async function handleSubmitAccessRequest() {
       triggerN8nEvent(state.storeConfig.n8nWebhookUrl, {
         eventType: 'staff_access_request',
         lineTargetId: targetId,
-        message: `🔐【合力發新員工權限申請】\n申請人：${displayName}\nLINE 暱稱：${p.displayName || '-'}\nLINE ID：${p.userId}\n備註：${appliedNote || '無'}\n\n請執行長開啟系統右上角「⚙️ 角色權限」進行審核：\n${appUrl}`,
+        applicantName: displayName,
+        lineDisplayName: p.displayName || displayName,
+        applicantLineUserId: p.userId,
+        staffId: rec?.id || '',
+        appliedNote: appliedNote || '無',
+        appliedAt: rec?.created_at || new Date().toISOString(),
+        message: `🔐【合力發新員工權限申請】\n申請人：${displayName}\nLINE 暱稱：${p.displayName || '-'}\n備註：${appliedNote || '無'}\n\n備用網頁審核入口：\n${appUrl}`,
       });
     });
 
@@ -3193,10 +3200,11 @@ function renderRoleSettings() {
                         <div class="text-[10px] font-mono text-slate-500 break-all mt-0.5">ID: ${escapeHtml(req.line_user_id)}</div>
                         ${req.applied_note ? `<div class="text-[11px] text-slate-600 mt-1">備註：${escapeHtml(req.applied_note)}</div>` : ''}
                       </div>
-                      <div class="grid grid-cols-3 gap-1.5">
-                        <button onclick="handleReviewStaff('${req.id}', 'approved', 'manager')" class="py-1.5 bg-amber-500 hover:bg-amber-600 text-white font-bold rounded-lg text-[11px]">核准為店長</button>
-                        <button onclick="handleReviewStaff('${req.id}', 'approved', 'technician')" class="py-1.5 bg-line hover:bg-lineDark text-white font-bold rounded-lg text-[11px]">核准為技師</button>
-                        <button onclick="handleReviewStaff('${req.id}', 'rejected', 'technician')" class="py-1.5 bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 font-bold rounded-lg text-[11px]">駁回</button>
+                      <div class="grid grid-cols-2 gap-1.5">
+                        <button onclick="handleReviewStaff('${req.id}', 'approved', 'technician')" class="py-1.5 bg-green-600 hover:bg-green-700 text-white font-bold rounded-lg text-[11px]">✅ 門市人員</button>
+                        <button onclick="handleReviewStaff('${req.id}', 'approved', 'manager')" class="py-1.5 bg-orange-600 hover:bg-orange-700 text-white font-bold rounded-lg text-[11px]">👔 店長</button>
+                        <button onclick="handleReviewStaff('${req.id}', 'approved', 'partner')" class="py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-lg text-[11px]">🤝 合作廠商</button>
+                        <button onclick="handleReviewStaff('${req.id}', 'rejected', 'technician')" class="py-1.5 bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 font-bold rounded-lg text-[11px]">❌ 拒絕</button>
                       </div>
                     </div>`
                       )
@@ -3215,7 +3223,14 @@ function renderRoleSettings() {
           ${approvedStaff
             .map((st) => {
               const meta = getRoleMeta(st.role);
-              const nextRole = st.role === 'technician' ? 'manager' : st.role === 'manager' ? 'ceo' : 'technician';
+              const nextRole =
+                st.role === 'technician'
+                  ? 'manager'
+                  : st.role === 'manager'
+                    ? 'partner'
+                    : st.role === 'partner'
+                      ? 'ceo'
+                      : 'technician';
               const isSelf = st.line_user_id === state.currentUser.lineUserId;
               return `
                 <div class="flex items-center justify-between bg-white p-2.5 rounded-xl border border-slate-200 gap-2">
@@ -3243,8 +3258,9 @@ function renderRoleSettings() {
                 <div class="grid grid-cols-2 gap-2">
                   <input id="staff-name" type="text" placeholder="姓名 (如：林技師)" class="bg-white border border-slate-200 rounded-lg px-2.5 py-1.5">
                   <select id="staff-role" class="bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 font-semibold">
-                    <option value="technician">技師 (隱藏成本)</option>
+                    <option value="technician">門市人員 (隱藏成本)</option>
                     <option value="manager">店長 (可看成本毛利)</option>
+                    <option value="partner">合作廠商 (合作夥伴權限)</option>
                     <option value="ceo">執行長 (最高審核權)</option>
                   </select>
                 </div>
