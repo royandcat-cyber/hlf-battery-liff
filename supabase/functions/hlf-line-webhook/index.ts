@@ -5,9 +5,6 @@ import { pushLineText, replyLineText, verifyLineSignature } from "./lib/line_cry
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
 const ADMIN_KEY_NAME = ["SUPABASE", "SERVICE", "ROLE", "KEY"].join("_");
 const SUPABASE_ADMIN_KEY = Deno.env.get(ADMIN_KEY_NAME) ?? "";
-const HLF_LINE_CHANNEL_SECRET = Deno.env.get("HLF_LINE_CHANNEL_SECRET") ?? "";
-const HLF_LINE_ACCESS_TOKEN = Deno.env.get("HLF_LINE_CHANNEL_ACCESS_TOKEN") ?? "";
-const HLF_CEO_LINE_USER_ID = Deno.env.get("HLF_CEO_LINE_USER_ID") ?? "";
 
 const ROLE_CONFIG: Record<string, { label: string; title: string }> = {
   manager: { label: "店長", title: "門市店長" },
@@ -15,11 +12,15 @@ const ROLE_CONFIG: Record<string, { label: string; title: string }> = {
   partner: { label: "合作廠商", title: "合作廠商" },
 };
 
-function isAllowedCeoUid(actorUid: string, dbActor: { role?: string; status?: string; is_active?: boolean } | null): boolean {
+function isAllowedCeoUid(
+  actorUid: string,
+  dbActor: { role?: string; status?: string; is_active?: boolean } | null,
+  ceoEnvRaw: string,
+): boolean {
   if (!dbActor || dbActor.role !== "ceo" || dbActor.status !== "approved" || !dbActor.is_active) {
     return false;
   }
-  const envCeos = HLF_CEO_LINE_USER_ID.split(",").map((s) => s.trim()).filter((s) => s.startsWith("U"));
+  const envCeos = ceoEnvRaw.split(",").map((s) => s.trim()).filter((s) => s.startsWith("U"));
   if (envCeos.length > 0 && !envCeos.includes(actorUid)) {
     return false;
   }
@@ -34,10 +35,27 @@ Deno.serve(async (req: Request) => {
     });
   }
 
+  const rawSecret = Deno.env.get("HLF_LINE_CHANNEL_SECRET") ?? "";
+  const channelSecret = rawSecret.trim();
+  const accessToken = (Deno.env.get("HLF_LINE_CHANNEL_ACCESS_TOKEN") ?? "").trim();
+  const ceoEnvRaw = (Deno.env.get("HLF_CEO_LINE_USER_ID") ?? "").trim();
+
   const rawBody = await req.text();
-  const signature = req.headers.get("x-line-signature");
-  const validSig = await verifyLineSignature(rawBody, signature, HLF_LINE_CHANNEL_SECRET);
+  const signature = req.headers.get("x-line-signature")?.trim() ?? null;
+  const validSig = await verifyLineSignature(rawBody, signature, channelSecret);
   if (!validSig) {
+    console.warn(
+      JSON.stringify({
+        tag: "hlf_webhook_sig_fail",
+        hasHlfSecret: channelSecret.length > 0,
+        hlfSecretLen: channelSecret.length,
+        hadWhitespace: rawSecret !== channelSecret,
+        hasSigHeader: Boolean(signature),
+        hasHlfToken: accessToken.length > 0,
+        hlfTokenLen: accessToken.length,
+        hasHlfCeo: ceoEnvRaw.length > 0,
+      }),
+    );
     return new Response(JSON.stringify({ ok: false, error: "INVALID_LINE_SIGNATURE" }), {
       status: 401,
       headers: { "Content-Type": "application/json" },
@@ -75,7 +93,7 @@ Deno.serve(async (req: Request) => {
       .eq("line_user_id", actorUid)
       .maybeSingle();
 
-    if (!isAllowedCeoUid(actorUid, actor)) {
+    if (!isAllowedCeoUid(actorUid, actor, ceoEnvRaw)) {
       await sb.from("hlf_security_audit_logs").insert({
         event_type: "line_postback_approval",
         actor_line_user_id: actorUid,
@@ -86,7 +104,7 @@ Deno.serve(async (req: Request) => {
         result: "blocked",
         reason: "非執行長本人 LINE User ID 嘗試點擊審核卡片",
       });
-      await replyLineText(replyToken, HLF_LINE_ACCESS_TOKEN, "⛔ 權限不足：僅限執行長本人可執行一鍵核准或拒絕作業。");
+      await replyLineText(replyToken, accessToken, "⛔ 權限不足：僅限執行長本人可執行一鍵核准或拒絕作業。");
       continue;
     }
 
@@ -125,13 +143,13 @@ Deno.serve(async (req: Request) => {
 
       await replyLineText(
         replyToken,
-        HLF_LINE_ACCESS_TOKEN,
+        accessToken,
         `✅ 已完成權限開通！\n申請人：${target?.display_name || targetUid}\n核准角色：${cfg.label}\n審核執行長：${reviewerName}`,
       );
 
       await pushLineText(
         targetUid,
-        HLF_LINE_ACCESS_TOKEN,
+        accessToken,
         `✅【合力發進銷存權限已開通】\n${target?.display_name || "夥伴"} 您好，執行長已核准您的存取申請！\n核定角色：${cfg.label}\n現在打開系統重新整理即可開始作業。`,
       );
     } else if (action === "REJECT_STAFF") {
@@ -161,13 +179,13 @@ Deno.serve(async (req: Request) => {
 
       await replyLineText(
         replyToken,
-        HLF_LINE_ACCESS_TOKEN,
+        accessToken,
         `❌ 已拒絕開通申請\n申請人：${target?.display_name || targetUid}\n審核執行長：${reviewerName}`,
       );
 
       await pushLineText(
         targetUid,
-        HLF_LINE_ACCESS_TOKEN,
+        accessToken,
         `❌【合力發進銷存申請未通過】\n${target?.display_name || "夥伴"} 您好，您的系統存取申請未通過審核，如有疑問請聯繫執行長。`,
       );
     }
