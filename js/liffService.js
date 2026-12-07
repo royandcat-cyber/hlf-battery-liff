@@ -12,7 +12,7 @@ export const liffState = {
 
 export function isMockModeEnabled() {
   const params = new URLSearchParams(window.location.search);
-  return params.get('mock') === '1';
+  return isLocalDevHost() || params.get('mock') === '1';
 }
 
 export function isLocalDevHost() {
@@ -24,7 +24,7 @@ export async function initLiff(liffId) {
   liffState.liffId = (liffId || '').trim();
   liffState.errorMessage = '';
 
-  // 僅限網址明確帶入 ?mock=1 時才進入純本機模擬測試模式
+  // 本機 localhost/127.0.0.1 或網址明確帶入 ?mock=1 時進入純本機模擬測試模式
   if (isMockModeEnabled()) {
     liffState.initialized = true;
     liffState.mode = 'browser_mock';

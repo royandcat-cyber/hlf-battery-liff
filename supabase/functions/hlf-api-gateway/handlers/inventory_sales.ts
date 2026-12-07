@@ -4,6 +4,7 @@ import {
   generateWarrantyNo,
   jsonResponse,
   pushLowStockLineAlert,
+  pushStoreLineAlert,
   sanitizeBatteryForRole,
   sanitizeDeliveryForRole,
   sanitizeLogForRole,
@@ -17,9 +18,8 @@ const RECYCLE_UNIT_DISCOUNT: Record<string, number> = {
 };
 
 export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | null> {
-  const { sb, role, uid, uname, action, payload } = ctx;
+  const { sb, req, role, uid, uname, action, payload } = ctx;
 
-  // 1. FETCH_ALL：嚴格依角色隔離與後端去敏
   if (action === "FETCH_ALL") {
     if (role === "partner") {
       const { data: staffRow } = await sb
@@ -36,21 +36,25 @@ export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | 
         query = query.eq("partner_line_user_id", uid);
       }
       const { data: deliveries, error } = await query;
-      if (error) return jsonResponse({ ok: false, error: error.message }, 500);
+      if (error) return jsonResponse({ ok: false, error: error.message }, 500, req);
 
-      return jsonResponse({
-        ok: true,
-        batteries: [],
-        suppliers: [],
-        logs: [],
-        warranties: [],
-        settlements: [],
-        staff: [],
-        approvalRequests: [],
-        deliveryReceipts: (deliveries || []).map((r) => sanitizeDeliveryForRole(r, role)),
-        recyclePending: { car_std: 0, car_lg: 0, moto: 0, total: 0 },
-        storeConfig: { storeName: "合力發電池" },
-      });
+      return jsonResponse(
+        {
+          ok: true,
+          batteries: [],
+          suppliers: [],
+          logs: [],
+          warranties: [],
+          settlements: [],
+          staff: [],
+          approvalRequests: [],
+          deliveryReceipts: (deliveries || []).map((r) => sanitizeDeliveryForRole(r, role)),
+          recyclePending: { car_std: 0, car_lg: 0, moto: 0, total: 0 },
+          storeConfig: { storeName: "合力發電池" },
+        },
+        200,
+        req,
+      );
     }
 
     const isMgr = role === "ceo" || role === "manager";
@@ -76,26 +80,29 @@ export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | 
     });
     const storeCfg = (settingsMap.store_config as Record<string, unknown>) || {};
 
-    return jsonResponse({
-      ok: true,
-      batteries: (bRes.data || []).map((b) => sanitizeBatteryForRole(b, role)),
-      suppliers: supRes.data || [],
-      logs: (logRes.data || []).map((l) => sanitizeLogForRole(l, role)),
-      warranties: (warRes.data || []).map((w) => sanitizeWarrantyForRole(w, role)),
-      settlements: setRes.data || [],
-      staff: stfRes.data || [],
-      approvalRequests: appRes.data || [],
-      deliveryReceipts: (delRes.data || []).map((r) => sanitizeDeliveryForRole(r, role)),
-      recyclePending: settingsMap.recycle_pending || { car_std: 0, car_lg: 0, moto: 0, total: 0 },
-      storeConfig: {
-        storeName: String(storeCfg.storeName || "合力發電池"),
-        liffId: String(storeCfg.liffId || ""),
-        lineNotifyTargetId: isMgr ? String(storeCfg.lineNotifyTargetId || "") : "",
+    return jsonResponse(
+      {
+        ok: true,
+        batteries: (bRes.data || []).map((b) => sanitizeBatteryForRole(b, role)),
+        suppliers: supRes.data || [],
+        logs: (logRes.data || []).map((l) => sanitizeLogForRole(l, role)),
+        warranties: (warRes.data || []).map((w) => sanitizeWarrantyForRole(w, role)),
+        settlements: setRes.data || [],
+        staff: stfRes.data || [],
+        approvalRequests: appRes.data || [],
+        deliveryReceipts: (delRes.data || []).map((r) => sanitizeDeliveryForRole(r, role)),
+        recyclePending: settingsMap.recycle_pending || { car_std: 0, car_lg: 0, moto: 0, total: 0 },
+        storeConfig: {
+          storeName: String(storeCfg.storeName || "合力發電池"),
+          liffId: String(storeCfg.liffId || ""),
+          lineNotifyTargetId: isMgr ? String(storeCfg.lineNotifyTargetId || "") : "",
+        },
       },
-    });
+      200,
+      req,
+    );
   }
 
-  // 2. EXECUTE_SALE：舊電池回收顆數上限＋防重複綁定熔斷＋單一資料庫交易 RPC＋防偽保固卡
   if (action === "EXECUTE_SALE") {
     const batteryId = String(payload.battery_id || "");
     const qty = Number(payload.qty || 0);
@@ -107,22 +114,21 @@ export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | 
     const privacyAck = Boolean(payload.privacy_notice_ack);
 
     if (!privacyAck) {
-      return jsonResponse({ ok: false, error: "須先勾選台灣《個資法》告知聲明" }, 400);
+      return jsonResponse({ ok: false, error: "須先勾選台灣《個資法》告知聲明" }, 400, req);
     }
     if (!Number.isFinite(qty) || qty <= 0) {
-      return jsonResponse({ ok: false, error: "出貨數量必須大於 0" }, 400);
+      return jsonResponse({ ok: false, error: "出貨數量必須大於 0" }, 400, req);
     }
     if (!Number.isFinite(recycleQty) || recycleQty < 0 || recycleQty > qty) {
-      return jsonResponse({ ok: false, error: "實際回收舊電池顆數不可超過本次出貨顆數" }, 400);
+      return jsonResponse({ ok: false, error: "實際回收舊電池顆數不可超過本次出貨顆數" }, 400, req);
     }
     if (!Number.isFinite(recycleDiscount) || recycleDiscount < 0) {
-      return jsonResponse({ ok: false, error: "舊電池折抵金額不可為負數" }, 400);
+      return jsonResponse({ ok: false, error: "舊電池折抵金額不可為負數" }, 400, req);
     }
 
     const { data: bat } = await sb.from("hlf_batteries").select("*").eq("id", batteryId).eq("is_active", true).maybeSingle();
-    if (!bat) return jsonResponse({ ok: false, error: "找不到指定電池品項" }, 404);
+    if (!bat) return jsonResponse({ ok: false, error: "找不到指定電池品項" }, 404, req);
 
-    // 舊電池防重複綁定檢核（任何角色皆不可重複折抵同一顆舊電池）
     if (oldBatterySerial) {
       const { data: dupWar } = await sb
         .from("hlf_warranties")
@@ -146,6 +152,7 @@ export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | 
         return jsonResponse(
           { ok: false, circuit_breaker: true, error: `舊電池識別碼 ${oldBatterySerial} 已綁定過折抵，嚴禁重複使用！已通報執行長` },
           409,
+          req,
         );
       }
     }
@@ -169,6 +176,7 @@ export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | 
       return jsonResponse(
         { ok: false, circuit_breaker: true, error: "折抵金額異常或單價低於成本，已觸發熔斷並通報店長／執行長審核" },
         409,
+        req,
       );
     }
 
@@ -194,7 +202,7 @@ export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | 
 
     if (txErr) {
       const isDup = String(txErr.message || "").includes("DUPLICATE_OLD_BATTERY_SERIAL");
-      return jsonResponse({ ok: false, circuit_breaker: isDup, error: txErr.message }, isDup ? 409 : 400);
+      return jsonResponse({ ok: false, circuit_breaker: isDup, error: txErr.message }, isDup ? 409 : 400, req);
     }
 
     if (txResult?.low_stock_alert && txResult?.battery) {
@@ -206,28 +214,31 @@ export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | 
       }]);
     }
 
-    return jsonResponse({
-      ok: true,
-      battery: sanitizeBatteryForRole(txResult.battery, role),
-      log: sanitizeLogForRole(txResult.log, role),
-      warranty: sanitizeWarrantyForRole(txResult.warranty, role),
-      recyclePending: txResult.recycle_pending,
-      lowStockAlert: Boolean(txResult.low_stock_alert),
-    });
+    return jsonResponse(
+      {
+        ok: true,
+        battery: sanitizeBatteryForRole(txResult.battery, role),
+        log: sanitizeLogForRole(txResult.log, role),
+        warranty: sanitizeWarrantyForRole(txResult.warranty, role),
+        recyclePending: txResult.recycle_pending,
+        lowStockAlert: Boolean(txResult.low_stock_alert),
+      },
+      200,
+      req,
+    );
   }
 
-  // 3. SUBMIT_BLIND_COUNT：盲盤核對＋盤損 > 3% 強制原因與熔斷
   if (action === "SUBMIT_BLIND_COUNT") {
     const batteryId = String(payload.battery_id || "");
     const countedStock = Number(payload.counted_stock);
     const reason = String(payload.reason || "").trim();
 
     if (!Number.isFinite(countedStock) || countedStock < 0) {
-      return jsonResponse({ ok: false, error: "實盤數量必須為 0 以上之數字" }, 400);
+      return jsonResponse({ ok: false, error: "實盤數量必須為 0 以上之數字" }, 400, req);
     }
 
     const { data: bat } = await sb.from("hlf_batteries").select("*").eq("id", batteryId).eq("is_active", true).maybeSingle();
-    if (!bat) return jsonResponse({ ok: false, error: "找不到電池品項" }, 404);
+    if (!bat) return jsonResponse({ ok: false, error: "找不到電池品項" }, 404, req);
 
     const bookStock = Number(bat.stock || 0);
     const diff = countedStock - bookStock;
@@ -235,7 +246,7 @@ export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | 
 
     if (lossRatio > 0.03) {
       if (!reason) {
-        return jsonResponse({ ok: false, require_reason: true, error: "盤損差異超過 3%，必須填寫盤損原因才能送出" }, 400);
+        return jsonResponse({ ok: false, require_reason: true, error: "盤損差異超過 3%，必須填寫盤損原因才能送出" }, 400, req);
       }
       const summary = `盲盤盤損超標（>${Math.round(lossRatio * 100)}%）：${bat.brand} ${bat.model} 帳面 ${bookStock} → 實盤 ${countedStock}（差 ${diff}）`;
       await sb.from("hlf_approval_requests").insert({
@@ -249,7 +260,7 @@ export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | 
       });
       await alertCeosCircuitBreaker(sb, "盲盤盤損超標（> 3%）熔斷通報", `${summary}\n原因：${reason}\n盤點人員：${uname}`);
       if (role !== "ceo" && role !== "manager") {
-        return jsonResponse({ ok: false, circuit_breaker: true, error: "盤損超過 3%，已鎖定並通報執行長審核" }, 409);
+        return jsonResponse({ ok: false, circuit_breaker: true, error: "盤損超過 3%，已鎖定並通報執行長審核" }, 409, req);
       }
     }
 
@@ -261,7 +272,7 @@ export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | 
       .single();
 
     if (upErr || !updatedBat) {
-      return jsonResponse({ ok: false, error: upErr?.message || "更新庫存失敗" }, 500);
+      return jsonResponse({ ok: false, error: upErr?.message || "更新庫存失敗" }, 500, req);
     }
 
     await sb.from("hlf_inventory_logs").insert({
@@ -279,10 +290,9 @@ export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | 
       operator_role: role,
     });
 
-    return jsonResponse({ ok: true, diff, battery: sanitizeBatteryForRole(updatedBat, role) });
+    return jsonResponse({ ok: true, diff, battery: sanitizeBatteryForRole(updatedBat, role) }, 200, req);
   }
 
-  // 4. SUBMIT_PURCHASE：進價漲幅 > 5% 熔斷＋保留舊庫存 >90天補電提醒
   if (action === "SUBMIT_PURCHASE") {
     const batteryId = String(payload.battery_id || "");
     const supplierId = String(payload.supplier_id || "").trim();
@@ -292,11 +302,11 @@ export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | 
     const reason = String(payload.reason || "").trim();
 
     if (!Number.isFinite(qty) || qty <= 0) {
-      return jsonResponse({ ok: false, error: "入庫數量必須大於 0" }, 400);
+      return jsonResponse({ ok: false, error: "入庫數量必須大於 0" }, 400, req);
     }
 
     const { data: bat } = await sb.from("hlf_batteries").select("*").eq("id", batteryId).eq("is_active", true).maybeSingle();
-    if (!bat) return jsonResponse({ ok: false, error: "找不到電池品項" }, 404);
+    if (!bat) return jsonResponse({ ok: false, error: "找不到電池品項" }, 404, req);
 
     const oldCost = Number(bat.cost || 0);
     const newCost = role === "ceo" || role === "manager" ? (reqCost > 0 ? reqCost : oldCost) : oldCost;
@@ -304,7 +314,7 @@ export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | 
 
     if (surgeRatio > 0.05) {
       if (!reason) {
-        return jsonResponse({ ok: false, require_reason: true, error: "進貨單價漲幅超過 5%，必須填寫漲價說明才能送出" }, 400);
+        return jsonResponse({ ok: false, require_reason: true, error: "進貨單價漲幅超過 5%，必須填寫漲價說明才能送出" }, 400, req);
       }
       const summary = `進貨成本漲幅超標（+${Math.round(surgeRatio * 100)}%）：${bat.brand} ${bat.model} 原成本 $${oldCost} → 新進價 $${newCost}`;
       await sb.from("hlf_approval_requests").insert({
@@ -352,15 +362,18 @@ export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | 
       operator_role: role,
     });
 
-    return jsonResponse({
-      ok: true,
-      preservedNeedsCharge: keepNeedsCharge,
-      surgeAlert: surgeRatio > 0.05,
-      battery: sanitizeBatteryForRole(updatedBat || bat, role),
-    });
+    return jsonResponse(
+      {
+        ok: true,
+        preservedNeedsCharge: keepNeedsCharge,
+        surgeAlert: surgeRatio > 0.05,
+        battery: sanitizeBatteryForRole(updatedBat || bat, role),
+      },
+      200,
+      req,
+    );
   }
 
-  // 5. COMPLETE_RECHARGE：人工確認完成補電，才解除補電提醒
   if (action === "COMPLETE_RECHARGE") {
     const batteryId = String(payload.battery_id || "");
     const { data: bat } = await sb
@@ -369,7 +382,7 @@ export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | 
       .eq("id", batteryId)
       .select()
       .single();
-    if (!bat) return jsonResponse({ ok: false, error: "找不到電池品項" }, 404);
+    if (!bat) return jsonResponse({ ok: false, error: "找不到電池品項" }, 404, req);
     await sb.from("hlf_inventory_logs").insert({
       battery_id: batteryId,
       model: bat.model,
@@ -384,13 +397,12 @@ export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | 
       operator_name: uname,
       operator_role: role,
     });
-    return jsonResponse({ ok: true, battery: sanitizeBatteryForRole(bat, role) });
+    return jsonResponse({ ok: true, battery: sanitizeBatteryForRole(bat, role) }, 200, req);
   }
 
-  // 6. SUBMIT_B2B_DELIVERY：批發單價低於成本熔斷＋扣減庫存＋寫入異動紀錄
   if (action === "SUBMIT_B2B_DELIVERY") {
     const items = Array.isArray(payload.items) ? (payload.items as Array<Record<string, unknown>>) : [];
-    if (!items.length) return jsonResponse({ ok: false, error: "送貨明細不可為空" }, 400);
+    if (!items.length) return jsonResponse({ ok: false, error: "送貨明細不可為空" }, 400, req);
 
     const batIds = items.map((it) => String(it.battery_id || "")).filter(Boolean);
     const { data: bats } = await sb.from("hlf_batteries").select("*").in("id", batIds).eq("is_active", true);
@@ -403,12 +415,12 @@ export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | 
 
     for (const it of items) {
       const dbBat = batMap.get(String(it.battery_id || ""));
-      if (!dbBat) return jsonResponse({ ok: false, error: "送貨明細包含不存在或已下架的電池品項" }, 404);
+      if (!dbBat) return jsonResponse({ ok: false, error: "送貨明細包含不存在或已下架的電池品項" }, 404, req);
       const unitPrice = Number(it.unit_price || 0);
       const qty = Number(it.qty || 0);
-      if (qty <= 0) return jsonResponse({ ok: false, error: "送貨數量必須大於 0" }, 400);
+      if (qty <= 0) return jsonResponse({ ok: false, error: "送貨數量必須大於 0" }, 400, req);
       if (Number(dbBat.stock || 0) < qty) {
-        return jsonResponse({ ok: false, error: `${dbBat.brand} ${dbBat.model} 庫存不足（現有 ${dbBat.stock} 顆）` }, 400);
+        return jsonResponse({ ok: false, error: `${dbBat.brand} ${dbBat.model} 庫存不足（現有 ${dbBat.stock} 顆）` }, 400, req);
       }
       const dbCost = Number(dbBat.cost || 0);
       if (unitPrice < dbCost) {
@@ -434,6 +446,7 @@ export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | 
       return jsonResponse(
         { ok: false, circuit_breaker: true, error: "批發單價低於進貨成本，已觸發熔斷並通報店長／執行長審核" },
         409,
+        req,
       );
     }
 
@@ -464,7 +477,7 @@ export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | 
       .select()
       .single();
 
-    if (error) return jsonResponse({ ok: false, error: error.message }, 400);
+    if (error) return jsonResponse({ ok: false, error: error.message }, 400, req);
 
     const lowStockItems: Array<{ brand: string; model: string; stock: number; safety_stock: number }> = [];
     for (const it of items) {
@@ -498,11 +511,16 @@ export async function handleInventoryAndSales(ctx: AuthCtx): Promise<Response | 
       }
     }
 
+    await pushStoreLineAlert(
+      sb,
+      `📦【合力發 B2B 送貨電子簽收完成】\n單號：${receiptNo}\n收貨廠商：${payload.customer_name}\n總計：${totalQty} 顆｜金額 $${totalAmount.toLocaleString("zh-TW")}\n付款方式：${payload.payment_method || "月結掛帳"}\n送貨人員：${uname}`,
+    );
+
     if (lowStockItems.length) {
       await pushLowStockLineAlert(sb, lowStockItems);
     }
 
-    return jsonResponse({ ok: true, receipt: sanitizeDeliveryForRole(receipt, role) });
+    return jsonResponse({ ok: true, receipt: sanitizeDeliveryForRole(receipt, role) }, 200, req);
   }
 
   return null;

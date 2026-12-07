@@ -40,44 +40,45 @@ const RBAC_MATRIX: Record<string, string[]> = {
 
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
-    return new Response(null, { status: 204, headers: corsHeaders() });
+    return new Response(null, { status: 204, headers: corsHeaders(req) });
   }
   if (req.method !== "POST") {
-    return jsonResponse({ ok: false, error: "METHOD_NOT_ALLOWED" }, 405);
+    return jsonResponse({ ok: false, error: "METHOD_NOT_ALLOWED" }, 405, req);
   }
 
   let body: Record<string, unknown> = {};
   try {
     body = await req.json();
   } catch {
-    return jsonResponse({ ok: false, error: "INVALID_JSON" }, 400);
+    return jsonResponse({ ok: false, error: "INVALID_JSON" }, 400, req);
   }
 
   const action = String(body.action || "").trim();
   const payload = (body.payload as Record<string, unknown>) || {};
   const sb = getAdminClient();
 
-  // 1. 公開設定（僅回傳商店名稱與 LIFF ID，絕不回傳任何金鑰或內部設定）
   if (action === "PUBLIC_CONFIG") {
     const { data } = await sb.from("hlf_settings").select("value").eq("key", "store_config").maybeSingle();
     const cfg = (data?.value as Record<string, unknown>) || {};
-    return jsonResponse({
-      ok: true,
-      storeConfig: {
-        storeName: String(cfg.storeName || "合力發電池"),
-        liffId: String(cfg.liffId || ""),
+    return jsonResponse(
+      {
+        ok: true,
+        storeConfig: {
+          storeName: String(cfg.storeName || "合力發電池"),
+          liffId: String(cfg.liffId || ""),
+        },
       },
-    });
+      200,
+      req,
+    );
   }
 
-  // 2. 強制驗證官方 LINE ID Token
   const idToken = String(body.id_token || "");
   const verified = await verifyLineIdToken(idToken);
   if (!verified) {
-    return jsonResponse({ ok: false, authorized: false, error: "TOKEN_EXPIRED_OR_INVALID" }, 401);
+    return jsonResponse({ ok: false, authorized: false, error: "TOKEN_EXPIRED_OR_INVALID" }, 401, req);
   }
 
-  // 3. 新員工／合作廠商自助申請開通
   if (action === "REQUEST_ACCESS") {
     const displayName = String(payload.displayName || verified.name).trim();
     const appliedNote = String(payload.appliedNote || "").trim();
@@ -89,7 +90,7 @@ Deno.serve(async (req: Request) => {
       .maybeSingle();
 
     if (existing && existing.status === "approved" && existing.is_active) {
-      return jsonResponse({ ok: false, error: "ALREADY_APPROVED", staffRecord: existing }, 409);
+      return jsonResponse({ ok: false, error: "ALREADY_APPROVED", staffRecord: existing }, 409, req);
     }
 
     const { data: rec, error } = await sb
@@ -112,14 +113,13 @@ Deno.serve(async (req: Request) => {
       .single();
 
     if (error || !rec) {
-      return jsonResponse({ ok: false, error: error?.message || "REQUEST_FAILED" }, 500);
+      return jsonResponse({ ok: false, error: error?.message || "REQUEST_FAILED" }, 500, req);
     }
 
     await pushStaffApprovalFlexToCeos(sb, rec);
-    return jsonResponse({ ok: true, staffRecord: rec });
+    return jsonResponse({ ok: true, staffRecord: rec }, 200, req);
   }
 
-  // 4. 後端白名單與五級分權核實
   const { data: staff } = await sb
     .from("hlf_staff")
     .select("*")
@@ -137,6 +137,7 @@ Deno.serve(async (req: Request) => {
         error: "NOT_AUTHORIZED",
       },
       403,
+      req,
     );
   }
 
@@ -152,26 +153,31 @@ Deno.serve(async (req: Request) => {
       result: "blocked",
       reason: `角色 ${role} 嘗試呼叫未授權動作 ${action}`,
     });
-    return jsonResponse({ ok: false, error: "RBAC_FORBIDDEN" }, 403);
+    return jsonResponse({ ok: false, error: "RBAC_FORBIDDEN" }, 403, req);
   }
 
   if (action === "AUTH_CHECK") {
-    return jsonResponse({
-      ok: true,
-      authorized: true,
-      user: {
-        lineUserId: staff.line_user_id,
-        displayName: staff.display_name,
-        role,
-        title: staff.title || ROLE_TITLES[role] || "門市人員",
-        partnerCompanyName: staff.partner_company_name || "",
-        pictureUrl: verified.picture || staff.picture_url || "",
+    return jsonResponse(
+      {
+        ok: true,
+        authorized: true,
+        user: {
+          lineUserId: staff.line_user_id,
+          displayName: staff.display_name,
+          role,
+          title: staff.title || ROLE_TITLES[role] || "門市人員",
+          partnerCompanyName: staff.partner_company_name || "",
+          pictureUrl: verified.picture || staff.picture_url || "",
+        },
       },
-    });
+      200,
+      req,
+    );
   }
 
   const ctx: AuthCtx = {
     sb,
+    req,
     role,
     uid: verified.sub,
     uname: String(staff.display_name || verified.name),
@@ -182,5 +188,5 @@ Deno.serve(async (req: Request) => {
   const handled = (await handleInventoryAndSales(ctx)) ?? (await handleAdminAndSettings(ctx));
   if (handled) return handled;
 
-  return jsonResponse({ ok: false, error: `UNSUPPORTED_ACTION_${action}` }, 400);
+  return jsonResponse({ ok: false, error: `UNSUPPORTED_ACTION_${action}` }, 400, req);
 });

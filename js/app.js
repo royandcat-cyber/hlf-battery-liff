@@ -1929,7 +1929,7 @@ function renderRecycleAndReports() {
           : ''
       }
 
-      <div class="grid grid-cols-3 gap-2">
+      <div class="grid ${isManager() ? 'grid-cols-3' : 'grid-cols-2'} gap-2">
         <button onclick="handleExport('inventory')" class="py-2.5 px-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl text-[11px] font-bold text-slateDark flex flex-col items-center gap-1 active:scale-95 transition">
           <i data-lucide="boxes" class="w-4 h-4 text-line"></i>
           庫存盤點表
@@ -1938,10 +1938,14 @@ function renderRecycleAndReports() {
           <i data-lucide="bar-chart-3" class="w-4 h-4 text-sky-600"></i>
           ${isManager() ? '銷貨毛利表' : '銷貨明細表'}
         </button>
-        <button onclick="handleExport('warranties')" class="py-2.5 px-2 ${isManager() ? 'bg-slate-50 hover:bg-slate-100 border-slate-200 text-slateDark' : 'bg-slate-100 border-slate-200 text-slate-400 opacity-70'} border rounded-xl text-[11px] font-bold flex flex-col items-center gap-1 active:scale-95 transition">
-          <i data-lucide="${isManager() ? 'shield-check' : 'lock'}" class="w-4 h-4 ${isManager() ? 'text-amber-600' : 'text-slate-400'}"></i>
-          ${isManager() ? '保固名冊' : '保固(限主管)'}
-        </button>
+        ${
+          isManager()
+            ? `<button onclick="handleExport('warranties')" class="py-2.5 px-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl text-[11px] font-bold text-slateDark flex flex-col items-center gap-1 active:scale-95 transition">
+                <i data-lucide="shield-check" class="w-4 h-4 text-amber-600"></i>
+                保固名冊
+              </button>`
+            : ''
+        }
       </div>
     </div>
 
@@ -3077,17 +3081,20 @@ function setDeliveryPaymentFilter(pf) {
 
 // ==================== 系統設定抽屜 (角色權限 / 供應商 / LIFF & LINE 推播) ====================
 function openSettingsSheet(subTab = 'role') {
-  state.settingsSubTab = subTab;
+  state.settingsSubTab = isPartner() ? 'role' : subTab;
   renderSettingsSheet();
   document.getElementById('bottom-sheet').classList.remove('hidden');
 }
 
 function renderSettingsSheet() {
-  const tabs = [
-    { key: 'role', label: '角色權限' },
-    { key: 'suppliers', label: '供應商管理' },
-    { key: 'integrations', label: 'LIFF & 推播' },
-  ];
+  const tabs = isPartner()
+    ? [{ key: 'role', label: '角色權限' }]
+    : [
+        { key: 'role', label: '角色權限' },
+        { key: 'suppliers', label: '供應商管理' },
+        { key: 'integrations', label: 'LIFF & 推播' },
+      ];
+  if (isPartner()) state.settingsSubTab = 'role';
 
   const content = document.getElementById('bottom-sheet-content');
   content.innerHTML = `
@@ -3100,7 +3107,7 @@ function renderSettingsSheet() {
       </button>
     </div>
 
-    <div class="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-xl mb-4">
+    <div class="grid ${tabs.length === 1 ? 'grid-cols-1' : 'grid-cols-3'} gap-1.5 bg-slate-100 p-1 rounded-xl mb-4">
       ${tabs
         .map(
           (t) => `

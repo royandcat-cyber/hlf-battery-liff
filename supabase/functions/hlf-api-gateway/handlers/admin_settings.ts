@@ -1,4 +1,4 @@
-import { AuthCtx, jsonResponse, pushLineMessages, sanitizeBatteryForRole } from "../lib/common.ts";
+import { AuthCtx, jsonResponse, pushLineMessages, pushStoreLineAlert, sanitizeBatteryForRole } from "../lib/common.ts";
 
 const ROLE_TITLES: Record<string, string> = {
   ceo: "執行長 (CEO)",
@@ -15,9 +15,8 @@ const ROLE_LABELS: Record<string, string> = {
 };
 
 export async function handleAdminAndSettings(ctx: AuthCtx): Promise<Response | null> {
-  const { sb, role, uid, uname, action, payload } = ctx;
+  const { sb, req, role, uid, uname, action, payload } = ctx;
 
-  // 1. 新增／編輯電池品項
   if (action === "UPSERT_BATTERY") {
     const id = String(payload.id || "").trim();
     const record: Record<string, unknown> = {
@@ -35,30 +34,28 @@ export async function handleAdminAndSettings(ctx: AuthCtx): Promise<Response | n
       updated_at: new Date().toISOString(),
     };
     if (!record.sku_code || !record.model || !record.brand) {
-      return jsonResponse({ ok: false, error: "品項編號、型號與品牌不可為空" }, 400);
+      return jsonResponse({ ok: false, error: "品項編號、型號與品牌不可為空" }, 400, req);
     }
 
     if (id) {
       const { data, error } = await sb.from("hlf_batteries").update(record).eq("id", id).select().single();
-      if (error) return jsonResponse({ ok: false, error: error.message }, 400);
-      return jsonResponse({ ok: true, battery: sanitizeBatteryForRole(data, role) });
+      if (error) return jsonResponse({ ok: false, error: error.message }, 400, req);
+      return jsonResponse({ ok: true, battery: sanitizeBatteryForRole(data, role) }, 200, req);
     }
 
     const { data, error } = await sb.from("hlf_batteries").insert({ ...record, is_active: true }).select().single();
-    if (error) return jsonResponse({ ok: false, error: error.message }, 400);
-    return jsonResponse({ ok: true, battery: sanitizeBatteryForRole(data, role) });
+    if (error) return jsonResponse({ ok: false, error: error.message }, 400, req);
+    return jsonResponse({ ok: true, battery: sanitizeBatteryForRole(data, role) }, 200, req);
   }
 
-  // 2. 下架電池品項
   if (action === "ARCHIVE_BATTERY") {
     const id = String(payload.id || "").trim();
-    if (!id) return jsonResponse({ ok: false, error: "缺少電池 ID" }, 400);
+    if (!id) return jsonResponse({ ok: false, error: "缺少電池 ID" }, 400, req);
     const { error } = await sb.from("hlf_batteries").update({ is_active: false, updated_at: new Date().toISOString() }).eq("id", id);
-    if (error) return jsonResponse({ ok: false, error: error.message }, 400);
-    return jsonResponse({ ok: true });
+    if (error) return jsonResponse({ ok: false, error: error.message }, 400, req);
+    return jsonResponse({ ok: true }, 200, req);
   }
 
-  // 3. 新增／編輯供應商
   if (action === "UPSERT_SUPPLIER") {
     const id = String(payload.id || "").trim();
     const record = {
@@ -67,27 +64,25 @@ export async function handleAdminAndSettings(ctx: AuthCtx): Promise<Response | n
       phone: String(payload.phone || "").trim(),
       note: String(payload.note || "").trim(),
     };
-    if (!record.name) return jsonResponse({ ok: false, error: "供應商名稱不可為空" }, 400);
+    if (!record.name) return jsonResponse({ ok: false, error: "供應商名稱不可為空" }, 400, req);
     if (id) {
       const { data, error } = await sb.from("hlf_suppliers").update(record).eq("id", id).select().single();
-      if (error) return jsonResponse({ ok: false, error: error.message }, 400);
-      return jsonResponse({ ok: true, supplier: data });
+      if (error) return jsonResponse({ ok: false, error: error.message }, 400, req);
+      return jsonResponse({ ok: true, supplier: data }, 200, req);
     }
     const { data, error } = await sb.from("hlf_suppliers").insert({ ...record, is_active: true }).select().single();
-    if (error) return jsonResponse({ ok: false, error: error.message }, 400);
-    return jsonResponse({ ok: true, supplier: data });
+    if (error) return jsonResponse({ ok: false, error: error.message }, 400, req);
+    return jsonResponse({ ok: true, supplier: data }, 200, req);
   }
 
-  // 4. 停用供應商
   if (action === "ARCHIVE_SUPPLIER") {
     const id = String(payload.id || "").trim();
-    if (!id) return jsonResponse({ ok: false, error: "缺少供應商 ID" }, 400);
+    if (!id) return jsonResponse({ ok: false, error: "缺少供應商 ID" }, 400, req);
     const { error } = await sb.from("hlf_suppliers").update({ is_active: false }).eq("id", id);
-    if (error) return jsonResponse({ ok: false, error: error.message }, 400);
-    return jsonResponse({ ok: true });
+    if (error) return jsonResponse({ ok: false, error: error.message }, 400, req);
+    return jsonResponse({ ok: true }, 200, req);
   }
 
-  // 5. 環保回收清運結算
   if (action === "SUBMIT_RECYCLE_SETTLEMENT") {
     const vendorName = String(payload.vendor_name || "").trim();
     const qtyCarStd = Math.max(0, Number(payload.qty_car_std || 0));
@@ -98,7 +93,7 @@ export async function handleAdminAndSettings(ctx: AuthCtx): Promise<Response | n
     const note = String(payload.note || "").trim();
 
     if (!vendorName || totalQty <= 0) {
-      return jsonResponse({ ok: false, error: "請輸入回收廠商名稱並至少結算 1 顆舊電池" }, 400);
+      return jsonResponse({ ok: false, error: "請輸入回收廠商名稱並至少結算 1 顆舊電池" }, 400, req);
     }
 
     const { data: settlement, error } = await sb
@@ -116,7 +111,7 @@ export async function handleAdminAndSettings(ctx: AuthCtx): Promise<Response | n
       .select()
       .single();
 
-    if (error) return jsonResponse({ ok: false, error: error.message }, 400);
+    if (error) return jsonResponse({ ok: false, error: error.message }, 400, req);
 
     const { data: curPendRow } = await sb.from("hlf_settings").select("value").eq("key", "recycle_pending").maybeSingle();
     const curPend = (curPendRow?.value as Record<string, unknown>) || { car_std: 0, car_lg: 0, moto: 0, total: 0 };
@@ -141,16 +136,20 @@ export async function handleAdminAndSettings(ctx: AuthCtx): Promise<Response | n
       operator_role: role,
     });
 
-    return jsonResponse({ ok: true, settlement, recyclePending: nextPending });
+    await pushStoreLineAlert(
+      sb,
+      `♻️【合力發舊電池清運結算通知】\n回收廠商：${vendorName}\n結算顆數：${totalQty} 顆（汽車 ${qtyCarStd} / 歐規 ${qtyCarLg} / 機車 ${qtyMoto}）\n入帳收益：$${revenueAmount.toLocaleString("zh-TW")}\n剩餘待清運：${nextPending.total} 顆\n經手主管：${uname}`,
+    );
+
+    return jsonResponse({ ok: true, settlement, recyclePending: nextPending }, 200, req);
   }
 
-  // 6. 儲存系統整合設定（嚴格過濾白名單鍵名，禁止寫入 n8nWebhookUrl 或系統內部金鑰）
   if (action === "SAVE_STORE_CONFIG") {
     const key = String(payload.key || "").trim();
     const rawVal = (payload.value as Record<string, unknown>) || {};
 
     if (key === "store_config") {
-      if (role !== "ceo") return jsonResponse({ ok: false, error: "僅執行長可修改系統整合設定" }, 403);
+      if (role !== "ceo") return jsonResponse({ ok: false, error: "僅執行長可修改系統整合設定" }, 403, req);
       const { data: curRow } = await sb.from("hlf_settings").select("value").eq("key", "store_config").maybeSingle();
       const cur = (curRow?.value as Record<string, unknown>) || {};
       const cleanValue = {
@@ -161,8 +160,8 @@ export async function handleAdminAndSettings(ctx: AuthCtx): Promise<Response | n
       const { error } = await sb
         .from("hlf_settings")
         .upsert({ key: "store_config", value: cleanValue, updated_at: new Date().toISOString() });
-      if (error) return jsonResponse({ ok: false, error: error.message }, 400);
-      return jsonResponse({ ok: true, storeConfig: cleanValue });
+      if (error) return jsonResponse({ ok: false, error: error.message }, 400, req);
+      return jsonResponse({ ok: true, storeConfig: cleanValue }, 200, req);
     }
 
     if (key === "recycle_pending") {
@@ -173,14 +172,13 @@ export async function handleAdminAndSettings(ctx: AuthCtx): Promise<Response | n
       const { error } = await sb
         .from("hlf_settings")
         .upsert({ key: "recycle_pending", value: cleanPending, updated_at: new Date().toISOString() });
-      if (error) return jsonResponse({ ok: false, error: error.message }, 400);
-      return jsonResponse({ ok: true, recyclePending: cleanPending });
+      if (error) return jsonResponse({ ok: false, error: error.message }, 400, req);
+      return jsonResponse({ ok: true, recyclePending: cleanPending }, 200, req);
     }
 
-    return jsonResponse({ ok: false, error: "不允許寫入該設定鍵名" }, 403);
+    return jsonResponse({ ok: false, error: "不允許寫入該設定鍵名" }, 403, req);
   }
 
-  // 7. 原生測試 LINE 推播連線（取代舊的測試 n8n 按鈕）
   if (action === "TEST_LINE_NOTIFY") {
     let targetId = String(payload.lineTargetId || "").trim();
     if (!targetId) {
@@ -188,27 +186,30 @@ export async function handleAdminAndSettings(ctx: AuthCtx): Promise<Response | n
       targetId = String(((cfgRow?.value as Record<string, unknown>) || {}).lineNotifyTargetId || "").trim();
     }
     if (!targetId) {
-      return jsonResponse({ ok: true, notified: false, message: "後端 Supabase Edge Function 運作正常（尚未填寫 LINE 通知對象 ID）" });
+      return jsonResponse({ ok: true, notified: false, message: "後端 Supabase Edge Function 運作正常（尚未填寫 LINE 通知對象 ID）" }, 200, req);
     }
     const nowText = new Date(Date.now() + 8 * 3600000).toISOString().replace("T", " ").slice(0, 19);
     const sent = await pushLineMessages(targetId, [{
       type: "text",
       text: `✅【合力發電池 Supabase 原生推播測試】\n連線狀態：正常（已全面遷移至永久免費架構）\n操作人員：${uname}\n測試時間：${nowText}`,
     }]);
-    return jsonResponse({
-      ok: true,
-      notified: sent,
-      message: sent ? "LINE 推播測試成功！" : "Edge Function 連線正常，但 LINE 推播失敗（請確認 Channel Access Token 與對象 ID）",
-    });
+    return jsonResponse(
+      {
+        ok: true,
+        notified: sent,
+        message: sent ? "LINE 推播測試成功！" : "Edge Function 連線正常，但 LINE 推播失敗（請確認 Channel Access Token 與對象 ID）",
+      },
+      200,
+      req,
+    );
   }
 
-  // 8. 審核新員工／合作廠商開通申請（網頁備用管理）
   if (action === "REVIEW_STAFF") {
     const id = String(payload.id || "").trim();
     const status = String(payload.status || "").trim();
     const targetRole = String(payload.role || "technician").toLowerCase();
     if (!id || !["approved", "rejected"].includes(status)) {
-      return jsonResponse({ ok: false, error: "無效的審核參數" }, 400);
+      return jsonResponse({ ok: false, error: "無效的審核參數" }, 400, req);
     }
     const safeRole = ROLE_TITLES[targetRole] ? targetRole : "technician";
     const safeTitle = String(payload.title || (status === "approved" ? ROLE_TITLES[safeRole] : "申請未通過"));
@@ -227,7 +228,7 @@ export async function handleAdminAndSettings(ctx: AuthCtx): Promise<Response | n
       .select()
       .single();
 
-    if (error || !target) return jsonResponse({ ok: false, error: error?.message || "找不到該筆申請" }, 404);
+    if (error || !target) return jsonResponse({ ok: false, error: error?.message || "找不到該筆申請" }, 404, req);
 
     await sb.from("hlf_security_audit_logs").insert({
       event_type: "web_staff_review",
@@ -249,22 +250,21 @@ export async function handleAdminAndSettings(ctx: AuthCtx): Promise<Response | n
       await pushLineMessages(targetUid, [{ type: "text", text: msg }]);
     }
 
-    return jsonResponse({ ok: true, staffRecord: target });
+    return jsonResponse({ ok: true, staffRecord: target }, 200, req);
   }
 
-  // 9. 停用／移除員工白名單
   if (action === "DEACTIVATE_STAFF") {
     const id = String(payload.id || "").trim();
-    if (!id) return jsonResponse({ ok: false, error: "缺少員工 ID" }, 400);
+    if (!id) return jsonResponse({ ok: false, error: "缺少員工 ID" }, 400, req);
 
     const { data: target } = await sb.from("hlf_staff").select("*").eq("id", id).maybeSingle();
-    if (!target) return jsonResponse({ ok: false, error: "找不到該員工資料" }, 404);
+    if (!target) return jsonResponse({ ok: false, error: "找不到該員工資料" }, 404, req);
     if (String(target.line_user_id || "") === uid) {
-      return jsonResponse({ ok: false, error: "嚴禁停用執行長自己的帳號" }, 403);
+      return jsonResponse({ ok: false, error: "嚴禁停用執行長自己的帳號" }, 403, req);
     }
 
     const { error } = await sb.from("hlf_staff").update({ is_active: false }).eq("id", id);
-    if (error) return jsonResponse({ ok: false, error: error.message }, 400);
+    if (error) return jsonResponse({ ok: false, error: error.message }, 400, req);
 
     await sb.from("hlf_security_audit_logs").insert({
       event_type: "staff_deactivate",
@@ -278,20 +278,19 @@ export async function handleAdminAndSettings(ctx: AuthCtx): Promise<Response | n
       reason: "執行長於系統設定移除白名單權限",
     });
 
-    return jsonResponse({ ok: true });
+    return jsonResponse({ ok: true }, 200, req);
   }
 
-  // 10. 新增／變更員工角色（防止自我降權）
   if (action === "UPSERT_STAFF") {
     const id = String(payload.id || "").trim();
     const nextRole = String(payload.role || "technician").toLowerCase();
-    if (!ROLE_TITLES[nextRole]) return jsonResponse({ ok: false, error: "無效的角色代碼" }, 400);
+    if (!ROLE_TITLES[nextRole]) return jsonResponse({ ok: false, error: "無效的角色代碼" }, 400, req);
 
     if (id) {
       const { data: target } = await sb.from("hlf_staff").select("*").eq("id", id).maybeSingle();
-      if (!target) return jsonResponse({ ok: false, error: "找不到該員工資料" }, 404);
+      if (!target) return jsonResponse({ ok: false, error: "找不到該員工資料" }, 404, req);
       if (String(target.line_user_id || "") === uid && nextRole !== "ceo") {
-        return jsonResponse({ ok: false, error: "嚴禁執行長自我降權" }, 403);
+        return jsonResponse({ ok: false, error: "嚴禁執行長自我降權" }, 403, req);
       }
 
       const { data: updated, error } = await sb
@@ -308,7 +307,7 @@ export async function handleAdminAndSettings(ctx: AuthCtx): Promise<Response | n
         .select()
         .single();
 
-      if (error) return jsonResponse({ ok: false, error: error.message }, 400);
+      if (error) return jsonResponse({ ok: false, error: error.message }, 400, req);
 
       await sb.from("hlf_security_audit_logs").insert({
         event_type: "staff_role_change",
@@ -321,12 +320,12 @@ export async function handleAdminAndSettings(ctx: AuthCtx): Promise<Response | n
         result: "allowed",
         reason: `變更角色為 ${ROLE_LABELS[nextRole]}`,
       });
-      return jsonResponse({ ok: true, staffRecord: updated });
+      return jsonResponse({ ok: true, staffRecord: updated }, 200, req);
     }
 
     const lineUid = String(payload.line_user_id || "").trim();
     const displayName = String(payload.display_name || "").trim();
-    if (!lineUid || !displayName) return jsonResponse({ ok: false, error: "姓名與 LINE User ID 不可為空" }, 400);
+    if (!lineUid || !displayName) return jsonResponse({ ok: false, error: "姓名與 LINE User ID 不可為空" }, 400, req);
 
     const { data: created, error } = await sb
       .from("hlf_staff")
@@ -348,16 +347,15 @@ export async function handleAdminAndSettings(ctx: AuthCtx): Promise<Response | n
       .select()
       .single();
 
-    if (error) return jsonResponse({ ok: false, error: error.message }, 400);
-    return jsonResponse({ ok: true, staffRecord: created });
+    if (error) return jsonResponse({ ok: false, error: error.message }, 400, req);
+    return jsonResponse({ ok: true, staffRecord: created }, 200, req);
   }
 
-  // 11. 審核異常熔斷待辦
   if (action === "REVIEW_APPROVAL_REQUEST") {
     const id = String(payload.id || "").trim();
     const decision = String(payload.decision || "approved").toLowerCase();
     if (!id || !["approved", "rejected"].includes(decision)) {
-      return jsonResponse({ ok: false, error: "無效的異常審核參數" }, 400);
+      return jsonResponse({ ok: false, error: "無效的異常審核參數" }, 400, req);
     }
 
     const { data, error } = await sb
@@ -371,8 +369,8 @@ export async function handleAdminAndSettings(ctx: AuthCtx): Promise<Response | n
       .select()
       .single();
 
-    if (error) return jsonResponse({ ok: false, error: error.message }, 400);
-    return jsonResponse({ ok: true, approvalRequest: data });
+    if (error) return jsonResponse({ ok: false, error: error.message }, 400, req);
+    return jsonResponse({ ok: true, approvalRequest: data }, 200, req);
   }
 
   return null;

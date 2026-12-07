@@ -3,12 +3,12 @@
 Thumbs.db
 desktop.ini
 
-# 環境變數與機敏設定檔（禁止上傳至 GitHub）
+# 環境變數與機敏設定檔（嚴禁上傳 GitHub）
 .env
 .env.*
 !.env.example
 
-# 本機金鑰與憑證檔
+# 憑證、金鑰與簽章檔
 *.pem
 *.key
 *.p12
@@ -30,8 +30,7 @@ firebase-adminsdk*.json
 *.sqlite3
 *.db
 
-# 暫存檔、快取與執行紀錄
-*.log
+# 暫存、日誌、封存與建置輸出目錄（不發佈至公開網站）
 logs/
 *.tmp
 *.temp
@@ -39,6 +38,6 @@ tmp/
 temp/
 .cache/
 node_modules/
-
-# �ʦs�­쫬�ɡ]���o�G�ܤ��}�����^
+_archive/
 _archived_prototypes/
+dist/
